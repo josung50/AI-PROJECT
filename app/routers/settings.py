@@ -1,9 +1,5 @@
-import os
-import secrets
-
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
 
 from app.config import SETTINGS_KEYS, get_setting
@@ -11,20 +7,10 @@ from app.settings_store import mask, save_settings
 
 router = APIRouter(tags=["settings"])
 templates = Jinja2Templates(directory="templates")
-security = HTTPBasic()
-
-
-def _check_auth(credentials: HTTPBasicCredentials = Depends(security)) -> None:
-    expected_user = os.environ.get("SETTINGS_BASIC_AUTH_USER", "admin")
-    expected_password = os.environ.get("SETTINGS_BASIC_AUTH_PASSWORD", "")
-    user_ok = secrets.compare_digest(credentials.username, expected_user)
-    password_ok = secrets.compare_digest(credentials.password, expected_password)
-    if not (user_ok and password_ok):
-        raise HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Basic"})
 
 
 @router.get("/settings", response_class=HTMLResponse)
-def view_settings(request: Request, _: None = Depends(_check_auth)) -> HTMLResponse:
+def view_settings(request: Request) -> HTMLResponse:
     values = {key: mask(get_setting(key)) for key in SETTINGS_KEYS}
     return templates.TemplateResponse(request, "settings.html", {"values": values, "saved": False})
 
@@ -32,7 +18,6 @@ def view_settings(request: Request, _: None = Depends(_check_auth)) -> HTMLRespo
 @router.post("/settings", response_class=HTMLResponse)
 def update_settings(
     request: Request,
-    _: None = Depends(_check_auth),
     KAKAO_API_KEY: str = Form(""),
     NAVER_CLIENT_ID: str = Form(""),
     NAVER_CLIENT_SECRET: str = Form(""),

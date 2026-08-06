@@ -91,7 +91,7 @@ app/
 ├── settings_store.py        data/settings.json read/write, 마스킹
 ├── routers/
 │   ├── summary.py           GET /summary, GET /summary/radius, 업스트림 에러 처리
-│   └── settings.py          GET/POST /settings (Basic Auth + HTML 폼)
+│   └── settings.py          GET/POST /settings (인증 없는 HTML 폼)
 ├── clients/                 외부 API를 httpx로 직접 호출하는 얇은 래퍼들
 │   ├── kakao.py
 │   ├── naver.py
@@ -119,11 +119,11 @@ data/
 필요한 키 5개: `KAKAO_API_KEY`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`,
 `MOLIT_API_KEY`, `KAPT_API_KEY`. `.env.example` 참고.
 
-`/settings`는 Basic Auth(`SETTINGS_BASIC_AUTH_USER`/`SETTINGS_BASIC_AUTH_PASSWORD`)로
-보호된다. **배포 전 반드시 기본 비밀번호(`change-me`)를 교체할 것** — API 키를
-입력하는 화면이라 인증 없이 열려 있으면 그 자체로 키 유출 경로가 된다. 화면에
+`/settings`는 인증 없이 열려 있다(사용자 요청으로 Basic Auth를 뺐다). 화면에
 표시되는 현재 값은 마스킹 처리(`settings_store.mask`)되며, 빈 칸으로 제출한
-필드는 기존 값을 유지한다(부분 갱신).
+필드는 기존 값을 유지한다(부분 갱신). API 키를 입력하는 화면이 인증 없이
+열려 있다는 뜻이므로, 신뢰할 수 없는 네트워크에 그대로 노출하지 말고 내부망
+또는 리버스 프록시 단의 접근 제어와 함께 배포할 것.
 
 ## API 엔드포인트
 
