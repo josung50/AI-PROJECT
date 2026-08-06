@@ -61,6 +61,25 @@ async def fetch_complex_list(bjd_code: str, client: httpx.AsyncClient) -> list[d
     return [{"kapt_code": i.get("kaptCode"), "kapt_name": i.get("kaptName")} for i in items]
 
 
+async def fetch_address(kapt_code: str, client: httpx.AsyncClient) -> str | None:
+    """단지코드로 도로명주소(doroJuso, 없으면 지번주소 kaptAddr)만 가져온다.
+
+    이름 매칭이 실패했을 때(개명 등으로 MOLIT "아파트명"과 kapt "kaptName"이
+    아예 다른 단어를 쓰는 경우) 주소로 다시 매칭을 시도하기 위한 가벼운 조회 -
+    상세정보(주차대수)까지 곁들이는 fetch_complex_basis보다 필요한 것만 받는다.
+    """
+    response = await client.get(
+        _basis_url(),
+        params={"serviceKey": _require_key(), "kaptCode": kapt_code, "_type": "json"},
+        timeout=30.0,
+    )
+    response.raise_for_status()
+    item = response.json().get("response", {}).get("body", {}).get("item")
+    if not item:
+        return None
+    return item.get("doroJuso") or item.get("kaptAddr")
+
+
 async def fetch_complex_basis(kapt_code: str, client: httpx.AsyncClient) -> dict | None:
     """단지코드(kaptCode)로 세대수/시공사/준공일자(사용승인일)/주차대수를 가져온다.
 

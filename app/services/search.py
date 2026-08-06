@@ -204,6 +204,8 @@ async def _group_with_kapt_info(
             if matched and matched.get("kapt_code"):
                 group["_kapt_code"] = matched["kapt_code"]
 
+    await _match_remaining_by_address(groups, complex_list, client, warnings)
+
     for group in groups.values():
         kapt_code = group.pop("_kapt_code", None)
         if not kapt_code:
@@ -227,6 +229,54 @@ async def _group_with_kapt_info(
         group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
     result.sort(key=lambda g: g["kapt_name"])
     return result
+
+
+async def _match_remaining_by_address(
+    groups: dict[str, dict], complex_list: list[dict], client: httpx.AsyncClient, warnings: list[str]
+) -> None:
+    """이름 매칭이 실패한 그룹을 도로명주소로 다시 매칭해본다.
+
+    같은 단지가 개명되는 경우(예: "김포풍무푸르지오" -> "풍무푸르지오센트레빌")
+    MOLIT "아파트명"과 kapt "kaptName"이 공통 부분열조차 없을 수 있다 - 이런
+    경우 이름 기반 매칭은 원리적으로 답이 없다. 하지만 도로명주소는 개명과
+    무관하게 그대로이므로, 이름이 안 맞은 그룹만 대상으로 kapt 기본정보의
+    도로명주소(doroJuso)를 가져와 대조한다.
+
+    이름 매칭에 실패한 그룹이 없으면(가장 흔한 경우) 이 함수는 API 호출을
+    전혀 하지 않는다 - 실패한 그룹이 있을 때만, 그리고 이미 다른 그룹에
+    배정된 kaptCode는 제외하고, 남은 후보 전체의 주소를 동시에 조회한다.
+    """
+    unmatched = [g for g in groups.values() if g["_kapt_code"] is None and g["_road_address"]]
+    if not unmatched:
+        return
+
+    used_codes = {g["_kapt_code"] for g in groups.values() if g["_kapt_code"]}
+    remaining = [c for c in complex_list if c.get("kapt_code") and c["kapt_code"] not in used_codes]
+    if not remaining:
+        return
+
+    semaphore = asyncio.Semaphore(10)
+
+    async def _fetch(candidate: dict):
+        async with semaphore:
+            try:
+                address = await kapt.fetch_address(candidate["kapt_code"], client)
+            except _KAPT_ERRORS:
+                return candidate["kapt_code"], None
+            return candidate["kapt_code"], address
+
+    pairs = await asyncio.gather(*(_fetch(c) for c in remaining))
+    address_by_code = {code: addr for code, addr in pairs if addr}
+    if not address_by_code:
+        warnings.append("도로명주소 기반 재매칭에 필요한 kapt 주소 조회가 모두 실패했습니다")
+        return
+
+    for group in unmatched:
+        road_address = group["_road_address"]
+        matched_code = next((code for code, addr in address_by_code.items() if road_address in addr), None)
+        if matched_code:
+            group["_kapt_code"] = matched_code
+            address_by_code.pop(matched_code, None)  # 한 그룹당 한 번만 쓰이게
 
 
 async def _attach_building_ledger_info(groups: list[dict], client: httpx.AsyncClient, warnings: list[str]) -> None:
