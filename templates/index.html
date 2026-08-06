@@ -141,6 +141,7 @@
   let selectedLon = null;
   let map = null;
   let marker = null;
+  let resultCircle = null;
 
   const queryInput = document.getElementById("queryInput");
   const coordLabel = document.getElementById("coordLabel");
@@ -191,6 +192,37 @@
   oneYearAgo.setFullYear(today.getFullYear() - 1);
   document.getElementById("endDate").value = today.toISOString().slice(0, 10);
   document.getElementById("startDate").value = oneYearAgo.toISOString().slice(0, 10);
+
+  function zoomForRadius(km) {
+    if (km <= 0.5) return 16;
+    if (km <= 1) return 15;
+    if (km <= 2) return 14;
+    if (km <= 4) return 13;
+    if (km <= 8) return 12;
+    return 11;
+  }
+
+  function showSearchResultOnMap(center, radiusKm) {
+    if (!map || !center) return;
+    const position = new naver.maps.LatLng(center.lat, center.lon);
+    map.setCenter(position);
+    map.setZoom(zoomForRadius(radiusKm));
+
+    if (marker) marker.setMap(null);
+    marker = new naver.maps.Marker({ position: position, map: map });
+
+    if (resultCircle) resultCircle.setMap(null);
+    resultCircle = new naver.maps.Circle({
+      map: map,
+      center: position,
+      radius: radiusKm * 1000,
+      strokeColor: "#1a73e8",
+      strokeOpacity: 0.8,
+      strokeWeight: 2,
+      fillColor: "#1a73e8",
+      fillOpacity: 0.12,
+    });
+  }
 
   function formatPrice(v) {
     return v.toLocaleString("ko-KR") + "만원";
@@ -331,6 +363,7 @@
       }
       const groupCount = data.groups ? data.groups.length : 0;
       statusEl.textContent = `단지 ${groupCount}곳의 결과를 찾았습니다.`;
+      showSearchResultOnMap(data.center, data.radius_km);
       renderResults(data);
     } catch (err) {
       statusEl.textContent = "요청 중 오류가 발생했습니다: " + err;
