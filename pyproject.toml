@@ -1,0 +1,17 @@
+[project]
+name = "apt-summary-service"
+version = "0.1.0"
+description = "아파트명/도로명주소 또는 좌표+반경으로 실거래가와 공동주택 기본정보를 요약해서 제공하는 독립 REST 서비스"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "jinja2>=3.1",
+    "python-multipart>=0.0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
