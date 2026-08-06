@@ -195,7 +195,7 @@ docker run -d \
 
 | 항목 | 내용 | 위치 |
 |---|---|---|
-| **kapt API 엔드포인트 버전** | data.go.kr은 같은 서비스도 v1/v2/v3로 버전을 올리며 URL이 바뀐다. `DEFAULT_KAPT_LIST_URL`/`DEFAULT_KAPT_BASIS_URL`은 조사 시점 기준 후보값이다. 마이페이지 > 활용신청 상세보기에서 실제 승인된 Endpoint를 확인하고 다르면 `.env`의 `KAPT_LIST_URL`/`KAPT_BASIS_URL`로 덮어쓸 것 | `app/clients/kapt.py` |
+| **kapt API 엔드포인트 버전** | data.go.kr 공식 Swagger 콘솔은 로그인이 필요해 직접 열람하지 못했고, 공개 웹 검색으로 교차 확인한 결과 신뢰도가 둘로 갈린다. ① **기본정보**(`AptBasisInfoServiceV3/getAphusBassInfoV3`, 파라미터 `kaptCode`)는 서로 다른 두 출처가 동일하게 제시해 비교적 신뢰도가 높다. ② **단지목록**(`AptListService/getLegaldongAptList`)은 경로는 여러 출처가 일치했지만, 법정동코드를 넘기는 파라미터명이 출처마다 `loadCode`/`bjdCode`로 엇갈려 확정하지 못했다 — 그래서 `fetch_complex_list()`가 두 이름을 한 요청에 같이 보내는 방어 코드를 넣었다(정부 API는 대개 모르는 파라미터를 무시). 최종 확정은 data.go.kr 마이페이지 > 활용신청 상세보기(로그인 필요)에서 Swagger "Try it out"으로 실제 키로 한 번 호출해보는 게 가장 확실하다. 다르면 `.env`의 `KAPT_LIST_URL`/`KAPT_BASIS_URL`로 덮어쓸 것 | `app/clients/kapt.py` |
 | **네이버 Reverse Geocoding 응답 스키마** | `results[].code.id`를 법정동코드로 파싱하도록 작성했지만 실제 응답으로 검증하지 못했다. 첫 실제 호출 결과를 로그로 확인할 것 | `app/clients/naver.py` |
 | **아파트명 매칭 정확도** | 실거래 API "아파트명"과 kapt "kaptName" 표기 차이를 정규화+부분열매칭으로 처리하는데, 같은 브랜드 계열 단지가 여러 개인 지역(예: "OO자이 1차/2차")에서는 오탐 가능성이 있다. 정밀도가 중요해지면 `rapidfuzz` 등으로 교체 검토 | `app/services/matching.py` |
 | **kapt 데이터의 좌표 유무** | 조사 시점엔 위경도 필드를 확인하지 못했다(주소만 있는 것으로 추정). 실제로 있다면 흐름 B의 "실거래에 의존한 반경 판정" 한계를 없앨 수 있으니 최우선으로 확인해볼 가치가 있다 | `app/clients/kapt.py`, `app/services/radius_lookup.py` |
