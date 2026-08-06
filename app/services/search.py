@@ -6,7 +6,7 @@ import httpx
 
 from app.clients import building_ledger, kakao, kapt, molit, naver
 from app.config import get_radius_defaults
-from app.services.matching import normalize_apt_name
+from app.services.matching import dong_prefix_from_legal_name, find_best_match, normalize_apt_name
 
 _EARTH_RADIUS_KM = 6371.0
 _SUPPLY_AREA_WARNING = "공급면적은 이 서비스에서 제공되지 않습니다 (설계 단계에서 확인된 한계)"
@@ -88,7 +88,8 @@ async def run_search(
         if not nearby:
             warnings.append("조건에 맞는 실거래가 없습니다")
 
-        groups = await _group_with_kapt_info(nearby, legal["bjd_code"], client, warnings)
+        dong_prefix = dong_prefix_from_legal_name(legal.get("legal_dong_name", ""))
+        groups = await _group_with_kapt_info(nearby, legal["bjd_code"], dong_prefix, client, warnings)
         await _attach_building_ledger_info(groups, client, warnings)
         warnings.append(_SUPPLY_AREA_WARNING)
 
@@ -149,7 +150,7 @@ def _describe_kapt_error(exc: Exception) -> str:
 
 
 async def _group_with_kapt_info(
-    trades: list[dict], bjd_code: str, client: httpx.AsyncClient, warnings: list[str]
+    trades: list[dict], bjd_code: str, dong_prefix: str, client: httpx.AsyncClient, warnings: list[str]
 ) -> list[dict]:
     """kapt(공동주택 단지목록/기본정보) 조회가 실패해도 실거래 결과 자체는 이미
     확보했으니 전체 요청을 502로 죽이지 않는다 - warnings에 남기고 건축물정보
@@ -196,7 +197,10 @@ async def _group_with_kapt_info(
         )
 
         if group["_kapt_code"] is None:
-            matched = next((c for c in complex_list if normalize_apt_name(c.get("kapt_name", "")) == key), None)
+            # 완전일치만 보면 "풍무센트럴푸르지오"(MOLIT, 이미 동이름 포함) 같은
+            # 경우도 놓친다 - find_best_match의 부분열 폴백까지 반드시 거쳐야 한다
+            # (이 폴백 로직이 정의만 되고 실제로는 호출된 적이 없던 버그를 여기서 고쳤다).
+            matched = find_best_match(trade["apt_name"], complex_list, dong_prefix=dong_prefix)
             if matched and matched.get("kapt_code"):
                 group["_kapt_code"] = matched["kapt_code"]
 
