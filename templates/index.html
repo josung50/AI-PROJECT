@@ -28,6 +28,15 @@
   .field-row { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
   .field-row > div { flex: 1; min-width: 160px; }
   label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 4px; }
+  .checkbox-field label { display: flex; align-items: center; gap: 6px; }
+  .checkbox-field input[type=checkbox] { width: auto; margin: 0; }
+  .checkbox-field .hint { font-size: 0.78rem; color: #777; font-weight: 400; margin-top: 4px; }
+  .type-badge {
+    font-size: 0.72rem; font-weight: 700; border-radius: 4px; padding: 1px 7px;
+    margin-right: 6px; vertical-align: middle;
+  }
+  .type-badge.apt { background: #e3f0ff; color: #1a5fb4; }
+  .type-badge.offi { background: #fdf0e6; color: #b45a1a; }
   input[type=text], input[type=date], input[type=number] {
     width: 100%; padding: 8px; box-sizing: border-box; font-size: 0.95rem;
   }
@@ -108,6 +117,13 @@
         <div>
           <label for="radiusKm">반경 (km)</label>
           <input type="number" id="radiusKm" step="0.1" min="0.1" value="{{ default_radius_km }}" required />
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="checkbox-field">
+          <label for="includeOffitel"><input type="checkbox" id="includeOffitel" /> 오피스텔 포함</label>
+          <div class="hint">오피스텔은 kapt(공동주택관리정보)에 등록되지 않아 세대수/시공사/주차대수는 안 나오고
+          거래 내역과 건폐율/용적률만 나옵니다. 아파트와 함께 조회하면 API 호출이 늘어 조회가 느려집니다.</div>
         </div>
       </div>
     </fieldset>
@@ -206,9 +222,14 @@
     if (group.floor_area_ratio !== null && group.floor_area_ratio !== undefined) {
       metaParts.push(`용적률 ${group.floor_area_ratio}%`);
     }
+    const isOffi = group.property_type === "오피스텔";
+    const badgeHtml = `<span class="type-badge ${isOffi ? "offi" : "apt"}">${group.property_type}</span>`;
+    const metaHtml = metaParts.length
+      ? `<div class="meta">${metaParts.join(" · ")}</div>`
+      : `<div class="meta">${isOffi ? "오피스텔은 공동주택정보(kapt) 대상이 아님" : "공동주택 기본정보 매칭 안 됨"}</div>`;
     header.innerHTML = `<div class="text">
-        <div class="name">${group.kapt_name}</div>
-        ${metaParts.length ? `<div class="meta">${metaParts.join(" · ")}</div>` : `<div class="meta">공동주택 기본정보 매칭 안 됨</div>`}
+        <div class="name">${badgeHtml}${group.kapt_name}</div>
+        ${metaHtml}
       </div>
       <div class="count-badge">${group.rows.length}건</div>`;
     card.appendChild(header);
@@ -280,6 +301,7 @@
       start_date: document.getElementById("startDate").value,
       end_date: document.getElementById("endDate").value,
       radius_km: parseFloat(document.getElementById("radiusKm").value),
+      include_officetel: document.getElementById("includeOffitel").checked,
     };
     if (selectedLat !== null) {
       payload.lat = selectedLat;

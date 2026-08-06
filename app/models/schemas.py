@@ -18,6 +18,7 @@ class TransactionRow(BaseModel):
 
 class ApartmentGroup(BaseModel):
     kapt_name: str
+    property_type: str = "아파트"
     household_count: int | None = None
     builder: str | None = None
     completion_date: str | None = None
@@ -46,6 +47,7 @@ class SearchRequest(BaseModel):
     start_date: str
     end_date: str
     radius_km: float
+    include_officetel: bool = False
 
 
 class SearchResponse(BaseModel):

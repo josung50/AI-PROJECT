@@ -6,9 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 독립 웹 애플리케이션(FastAPI + Jinja2 + 바닐라 JS, REST API가 제품이 아니라
 검색 페이지가 제품). 브라우저에서 아파트명/도로명주소를 입력하거나 지도를
-클릭하고, 조회기간(YYYY-MM-DD~YYYY-MM-DD)+반경을 설정하면 국토교통부 실거래가
-+ 공동주택(단지) 기본정보를 아파트별·전용면적별로 정리해서 보여준다. 챗봇/LLM
-tool-calling이나 MCP를 쓰지 않는다.
+클릭하고, 조회기간(YYYY-MM-DD~YYYY-MM-DD)+반경(+선택적으로 오피스텔 포함)을
+설정하면 국토교통부 실거래가 + 공동주택(단지) 기본정보를 단지별·전용면적별로
+정리해서 보여준다. 챗봇/LLM tool-calling이나 MCP를 쓰지 않는다.
 
 **`README.md`가 설계/구현/알려진 리스크의 authoritative 문서다.** 코드를 바꾸면
 README의 해당 절(특히 "알려진 리스크 / 검증 필요 항목")도 같이 갱신할 것.
@@ -92,3 +92,11 @@ POST /api/search 검색 실행 (routers/search.py, 업스트림 에러를 502로
   `(request, name, context)` 순서를 요구한다. 예전 방식 `(name, {"request":...})`으로
   쓰면 조용히 깨지지 않고 "unhashable dict" TypeError로 즉시 드러나긴 하지만,
   에러 메시지만 보면 원인을 짐작하기 어려우니 이 노트를 남겨둔다.
+- **`MAX_GEOCODE_CALLS` 상한은 매물 유형별로 따로 적용해야 한다** —
+  `_filter_by_radius`가 아파트+오피스텔을 합친 목록 하나에 상한을 걸었더니
+  먼저 오는 아파트가 상한을 다 써버려서 오피스텔이 지오코딩을 아예 못 받는
+  버그가 실제로 있었다. 매물 유형을 더 추가할 때 이 패턴을 잊지 말 것.
+- 오피스텔 실거래 API(`RTMSDataSvcOffiTrade`)는 아파트 API와 응답 필드가
+  다르다 - 도로명주소가 없고 지번(`jibun`)만 있다. `app/clients/molit.py`가
+  "시군구+법정동+지번" 문자열을 만들어 `road_address` 필드 자리에 그대로
+  채워서, 이후 파이프라인은 출처(아파트/오피스텔)를 몰라도 되게 통일해뒀다.

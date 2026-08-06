@@ -49,6 +49,7 @@ async def api_search(payload: SearchRequest) -> dict:
             start_date=payload.start_date,
             end_date=payload.end_date,
             radius_km=payload.radius_km,
+            include_officetel=payload.include_officetel,
         )
     except _UPSTREAM_ERRORS as exc:
         status_code = 400 if isinstance(exc, ValueError) else 502

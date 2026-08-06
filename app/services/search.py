@@ -34,6 +34,7 @@ async def run_search(
     start_date: str,
     end_date: str,
     radius_km: float,
+    include_officetel: bool = False,
 ) -> dict:
     """검색 조건 3종(아파트명/도로명/좌표) 중 무엇으로 들어왔든 결국 "중심좌표 + 기간 +
     반경" 하나의 조건으로 합쳐서 처리한다 - 세 검색방식이 결과적으로 동일한 로직을
@@ -70,10 +71,10 @@ async def run_search(
             start, end = end, start
 
         deal_ymd_list = _months_between(start, end)
-        monthly_results = await asyncio.gather(
-            *(molit.fetch_monthly_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list),
-            return_exceptions=True,
-        )
+        fetchers = [molit.fetch_monthly_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+        if include_officetel:
+            fetchers += [molit.fetch_monthly_officetel_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+        monthly_results = await asyncio.gather(*fetchers, return_exceptions=True)
         all_trades: list[dict] = []
         for result in monthly_results:
             if isinstance(result, list):
@@ -106,10 +107,29 @@ async def _filter_by_radius(
     trades: list[dict], lat: float, lon: float, radius_km: float, client: httpx.AsyncClient
 ) -> list[dict]:
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
-    묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다."""
+    묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
+
+    이 상한은 매물 유형(아파트/오피스텔)별로 따로 적용한다 - 합쳐서 하나의 상한을
+    쓰면 먼저 처리되는 유형(항상 아파트가 먼저 온다)이 상한을 다 써버려서 뒤에 오는
+    유형(오피스텔)이 지오코딩 기회 자체를 못 받는 문제가 실제로 있었다. 거래량이
+    많은 지역에서 오피스텔 포함 검색을 했을 때 오피스텔이 통째로 0건 나오는
+    증상으로 나타났다.
+    """
     _, max_geocode = get_radius_defaults()
 
-    unique_roads = list(dict.fromkeys(t["road_address"] for t in trades if t["road_address"]))[:max_geocode]
+    unique_roads: list[str] = []
+    seen_roads: set[str] = set()
+    for property_type in ("아파트", "오피스텔"):
+        type_roads = list(
+            dict.fromkeys(
+                t["road_address"] for t in trades if t["road_address"] and t["property_type"] == property_type
+            )
+        )[:max_geocode]
+        for road in type_roads:
+            if road not in seen_roads:
+                seen_roads.add(road)
+                unique_roads.append(road)
+
     semaphore = asyncio.Semaphore(10)
 
     async def _geocode(road: str):
@@ -172,6 +192,7 @@ async def _group_with_kapt_info(
             key,
             {
                 "kapt_name": trade["apt_name"] or trade["road_address"],
+                "property_type": trade["property_type"],
                 "household_count": None,
                 "builder": None,
                 "completion_date": None,
@@ -196,7 +217,9 @@ async def _group_with_kapt_info(
             }
         )
 
-        if group["_kapt_code"] is None:
+        # kapt(공동주택관리정보시스템)는 아파트 전용 등록부라 오피스텔은 애초에
+        # 목록에 없다 - 매칭을 시도해봤자 실패만 하니 아파트 그룹만 시도한다.
+        if group["_kapt_code"] is None and group["property_type"] == "아파트":
             # 완전일치만 보면 "풍무센트럴푸르지오"(MOLIT, 이미 동이름 포함) 같은
             # 경우도 놓친다 - find_best_match의 부분열 폴백까지 반드시 거쳐야 한다
             # (이 폴백 로직이 정의만 되고 실제로는 호출된 적이 없던 버그를 여기서 고쳤다).
@@ -246,7 +269,9 @@ async def _match_remaining_by_address(
     전혀 하지 않는다 - 실패한 그룹이 있을 때만, 그리고 이미 다른 그룹에
     배정된 kaptCode는 제외하고, 남은 후보 전체의 주소를 동시에 조회한다.
     """
-    unmatched = [g for g in groups.values() if g["_kapt_code"] is None and g["_road_address"]]
+    unmatched = [
+        g for g in groups.values() if g["_kapt_code"] is None and g["_road_address"] and g["property_type"] == "아파트"
+    ]
     if not unmatched:
         return
 
