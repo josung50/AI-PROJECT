@@ -34,10 +34,12 @@ XML API 호출 방식은 `OGD_Integrated View/vendor/A2A-MCP-RealEstate`에서 �
                                  │
                  ┌───────────────┴───────────────────────┐
                  │  clients/  (외부 API 래퍼, httpx)        │
-                 │   ├─ kakao.py  장소명→도로명주소          │
+                 │   ├─ kakao.py  장소명→도로명주소,        │
+                 │   │            도로명주소→지번(PNU)       │
                  │   ├─ naver.py  지오코딩 / 역지오코딩       │
                  │   ├─ molit.py  실거래가 XML API           │
-                 │   └─ kapt.py   단지목록 / 기본정보 API    │
+                 │   ├─ kapt.py   단지목록/기본정보/상세정보  │
+                 │   └─ building_ledger.py 건폐율·용적률     │
                  └─────────────────────────────────────────┘
 ```
 
@@ -65,11 +67,20 @@ XML API 호출 방식은 `OGD_Integrated View/vendor/A2A-MCP-RealEstate`에서 �
    ⚠️ 최근 거래가 없는 단지는 좌표를 추정할 방법이 없어 반경 안에 있어도 결과에서
    누락될 수 있다 (아래 "알려진 리스크" 참고).
 5. 반경 안으로 확인된 거래를 **kapt** 단지목록에서 정규화된 아파트명으로 매칭해
-   `kaptCode`를 특정하고, kapt 기본정보 API로 세대수·시공사·준공일자·주차대수를
-   붙인다.
-6. 아파트(단지)별로 그룹핑하고, 그룹 안에서는 전용면적 → 거래일자 순으로 정렬해서
+   `kaptCode`를 특정하고, kapt 기본정보+상세정보 API 조합(아래 참고)으로 세대수·
+   시공사·준공일자·주차대수를 붙인다.
+6. 그룹별 대표 도로명주소를 **카카오 주소검색**(키워드검색과 다른 엔드포인트)으로
+   지번(PNU: 법정동코드+대지구분+번+지)으로 변환하고, **건축HUB** 총괄표제부(없으면
+   표제부로 폴백) API로 건폐율·용적률을 붙인다. 이름 매칭에 의존하지 않고 주소
+   기반이라, kapt 매칭에 실패한 단지도 건폐율/용적률은 대부분 채워진다.
+7. 아파트(단지)별로 그룹핑하고, 그룹 안에서는 전용면적 → 거래일자 순으로 정렬해서
    반환한다. 각 단계 실패는 전체 실패로 처리하지 않고 `warnings`에 담아 부분
    성공을 최대한 반환한다.
+
+**kapt 쪽은 API 하나로 안 끝난다** — 기본정보(`getAphusBassInfoV4`)에 세대수/
+시공사/준공일자는 있지만 주차대수 필드가 없고, 별도 상세정보(`getAphusDtlInfoV4`,
+같은 서비스의 다른 오퍼레이션)에만 주차대수(`kaptdPcnt`/`kaptdPcntu`)가 있다 -
+`kapt.fetch_complex_basis()`가 내부적으로 두 API를 호출해서 합친다.
 
 ## 디렉터리 구조
 
@@ -82,10 +93,11 @@ app/
 │   ├── search.py            GET / (검색 페이지), POST /api/search, 업스트림 에러 처리
 │   └── settings.py          GET/POST /settings (인증 없는 HTML 폼)
 ├── clients/                 외부 API를 httpx로 직접 호출하는 얇은 래퍼들
-│   ├── kakao.py
+│   ├── kakao.py              장소명→도로명주소, 도로명주소→지번(PNU)
 │   ├── naver.py
 │   ├── molit.py
-│   └── kapt.py
+│   ├── kapt.py                단지목록/기본정보/상세정보(주차대수)
+│   └── building_ledger.py    건축HUB 총괄표제부/표제부 (건폐율·용적률)
 ├── services/                오케스트레이션 + 도메인 로직
 │   ├── search.py             검색 조건 3종을 통합 처리하는 유일한 진입점
 │   └── matching.py           아파트명 정규화/매칭
@@ -105,8 +117,10 @@ data/
 | 1 (있으면 우선) | `data/settings.json` | `/settings` 화면에서 입력한 값. 컨테이너 재시작 없이 다음 요청부터 즉시 반영 |
 | 2 | `.env` / 환경변수 | 배포 시 고정값 (Docker `--env-file`, `docker-compose.yml`의 `env_file`) |
 
-필요한 키 5개: `KAKAO_API_KEY`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`,
-`MOLIT_API_KEY`, `KAPT_API_KEY`. `.env.example` 참고.
+필요한 키 6개: `KAKAO_API_KEY`, `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`,
+`MOLIT_API_KEY`, `KAPT_API_KEY`, `BUILDING_LEDGER_API_KEY`. `.env.example` 참고.
+뒤 세 개는 data.go.kr 계정당 하나의 "일반 인증키"가 공통으로 쓰이는 경우가
+많아 보통 같은 값이면 된다 (실제로 검증됨).
 
 `/settings`는 인증 없이 열려 있다(사용자 요청으로 Basic Auth를 뺐다). 화면에
 표시되는 현재 값은 마스킹 처리(`settings_store.mask`)되며, 빈 칸으로 제출한
@@ -116,10 +130,12 @@ data/
 
 **`NAVER_CLIENT_ID`는 두 곳에서 다르게 쓰인다**: 서버 쪽 지오코딩 호출의
 `X-NCP-APIGW-API-KEY-ID` 헤더로도 쓰이고, 검색 페이지(`GET /`)가 네이버 지도
-JS SDK를 로드할 때 `ncpClientId` 쿼리파라미터로 **브라우저에 그대로 노출**된다.
-NCP Maps Application은 원래 이 Client ID를 도메인 제한으로 보호하는 구조라
-노출 자체는 정상이다 — 하지만 `NAVER_CLIENT_SECRET`은 서버 쪽 호출에만 쓰이고
-절대 템플릿에 노출하면 안 된다 (`app/routers/search.py`의 `index()` 참고).
+JS SDK를 로드할 때 `ncpKeyId` 쿼리파라미터로 **브라우저에 그대로 노출**된다
+(예전 파라미터명 `ncpClientId`로 쓰면 같은 키로도 `Authentication Failed`가
+난다 — 실제로 겪고 고침, 아래 "알려진 리스크" 참고). NCP Maps Application은
+이 Client ID를 도메인 제한("Web 서비스 URL")으로 보호하는 구조라 노출 자체는
+정상이다 — 하지만 `NAVER_CLIENT_SECRET`은 서버 쪽 호출에만 쓰이고 절대
+템플릿에 노출하면 안 된다 (`app/routers/search.py`의 `index()` 참고).
 
 ## 검색 페이지 (`GET /`)
 
@@ -128,8 +144,10 @@ NCP Maps Application은 원래 이 Client ID를 도메인 제한으로 보호하
 - 조회 시작일/종료일(날짜 선택기, 기본값은 오늘 기준 최근 1년), 반경(km, 기본값은
   `DEFAULT_RADIUS_KM`).
 - "조회" 클릭 시 `POST /api/search`를 호출해 결과를 같은 페이지에 표로 렌더링.
-  결과는 아파트(단지)별 카드로 나뉘고, 카드 헤더에 세대수/시공사/준공일자/주차대수
-  (매칭됐을 때만), 카드 본문에 전용면적·거래일자·거래금액·층·중심에서 거리 표.
+  결과는 아파트(단지)별 카드로 나뉘고(기본은 접힌 상태, 클릭하면 펼쳐짐 — "전체
+  펼치기/접기" 버튼도 있음), 카드 헤더에 세대수/시공사/준공일자/주차대수(kapt
+  이름매칭 성공 시)와 건폐율/용적률(주소 기반이라 매칭률이 더 높음), 카드 본문에
+  전용면적·거래일자·거래금액·층·중심에서 거리 표.
 - `NAVER_CLIENT_ID`가 비어 있으면 지도 없이 텍스트 검색만 동작하도록 자동으로
   안내 문구를 보여준다.
 
@@ -143,7 +161,8 @@ REST API를 외부에 제공하는 게 목적이 아니라 검색 페이지의 �
 
 응답(`SearchResponse`): `center`(중심좌표+법정동명), `period`, `radius_km`,
 `groups`(아파트별 카드 — `kapt_name`/`household_count`/`builder`/
-`completion_date`/`parking`/`rows`), `warnings`.
+`completion_date`/`parking`/`coverage_ratio`(건폐율%)/`floor_area_ratio`(용적률%)/
+`site_area_m2`/`rows`), `warnings`.
 
 ## 로컬 개발
 
@@ -184,16 +203,14 @@ docker run -d \
 
 ## 알려진 리스크 / 검증 필요 항목
 
-이 스캐폴딩은 설계 검토 단계에서 확인된 지식을 바탕으로 작성한 **1차
-구현**이다. 실제 발급받은 키로 아래 항목을 반드시 검증한 뒤 운영에 투입할 것.
-
 | 항목 | 내용 | 위치 |
 |---|---|---|
-| **kapt API 엔드포인트 버전** | data.go.kr 공식 Swagger 콘솔은 로그인이 필요해 직접 열람하지 못했고, 공개 웹 검색으로 교차 확인한 결과 신뢰도가 둘로 갈린다. ① **기본정보**(`AptBasisInfoServiceV3/getAphusBassInfoV3`, 파라미터 `kaptCode`)는 서로 다른 두 출처가 동일하게 제시해 비교적 신뢰도가 높다. ② **단지목록**(`AptListService/getLegaldongAptList`)은 경로는 여러 출처가 일치했지만, 법정동코드를 넘기는 파라미터명이 출처마다 `loadCode`/`bjdCode`로 엇갈려 확정하지 못했다 — 그래서 `fetch_complex_list()`가 두 이름을 한 요청에 같이 보내는 방어 코드를 넣었다. 최종 확정은 data.go.kr 마이페이지 > 활용신청 상세보기(로그인 필요)에서 Swagger "Try it out"으로 실제 키로 한 번 호출해보는 게 가장 확실하다. 다르면 `.env`의 `KAPT_LIST_URL`/`KAPT_BASIS_URL`로 덮어쓸 것 | `app/clients/kapt.py` |
-| **네이버 Reverse Geocoding 응답 스키마** | `results[].code.id`를 법정동코드로 파싱하도록 작성했지만 실제 응답으로 검증하지 못했다. 첫 실제 호출 결과를 로그로 확인할 것 | `app/clients/naver.py` |
-| **아파트명 매칭 정확도** | 실거래 API "아파트명"과 kapt "kaptName" 표기 차이를 정규화+부분열매칭으로 처리하는데, 같은 브랜드 계열 단지가 여러 개인 지역(예: "OO자이 1차/2차")에서는 오탐 가능성이 있다. 정밀도가 중요해지면 `rapidfuzz` 등으로 교체 검토 | `app/services/matching.py` |
-| **kapt 데이터의 좌표 유무** | 조사 시점엔 위경도 필드를 확인하지 못했다(주소만 있는 것으로 추정). 실제로 있다면 "반경 내 단지가 실거래에 의존해야만 잡힌다"는 한계를 없앨 수 있으니 최우선으로 확인해볼 가치가 있다 | `app/clients/kapt.py`, `app/services/search.py` |
-| **공급면적 / 용적률 / 건폐율** | 설계 검토 결론대로 이번 범위에서 제공하지 않는다(K-apt 두 API엔 필드 자체가 없음, 건축HUB 건축물대장 API는 별도 활용신청+지번 매칭 필요) | 응답의 `warnings`에 항상 명시됨 |
+| ~~kapt/건축HUB API 엔드포인트~~ (해결됨) | data.go.kr 공식 Swagger 콘솔은 로그인이 필요해 직접 열람은 못 했지만, 각 데이터셋 상세페이지(`www.data.go.kr/data/{id}/openapi.do`)의 raw HTML에 서버 렌더링된 Swagger 스펙 JSON이 그대로 박혀 있다는 걸 발견해서 거기서 정확한 서비스명/오퍼레이션명을 뽑아내고, 실제 발급받은 키로 호출해서 진짜 데이터로 검증했다. 확정된 값: 단지목록 `AptListService3/getLegaldongAptList3`(파라미터는 `bjdCode`, `loadCode` 아님), 기본정보 `AptBasisInfoServiceV4/getAphusBassInfoV4`(세대수/시공사/준공일자, 주차대수는 없음), 상세정보 `AptBasisInfoServiceV4/getAphusDtlInfoV4`(주차대수만 여기 있음 — API 하나로는 안 되고 두 번 호출해야 함), 건축HUB `BldRgstHubService/getBrRecapTitleInfo`(총괄표제부, 없으면 `getBrTitleInfo` 표제부로 폴백) | `app/clients/kapt.py`, `app/clients/building_ledger.py` |
+| **네이버 Reverse Geocoding 응답 스키마** | `results[].code.id`를 법정동코드로 파싱하도록 짠 코드가 실제 검색(예: "은마아파트"→"서울특별시 강남구 대치동", "역삼우정에쉐르2"→"서울특별시 강남구 역삼동")에서 매번 정확히 맞았다 — 간접적으로 검증됨. 다만 전국 모든 지역/예외 케이스(도서산간 등)까지 확인한 건 아니다 | `app/clients/naver.py` |
+| **아파트명 매칭 정확도** | 실거래 API "아파트명"과 kapt "kaptName" 표기 차이를 정규화+부분열매칭으로 처리하는데, 실제 테스트에서도 10개 단지 중 3개만 매칭되고 나머지("e-편한세상", "래미안퍼스티지" 등 흔한 브랜드명)는 실패했다 — 짐작보다 실패율이 높다. 정밀도가 중요해지면 `rapidfuzz` 등으로 교체 검토. **건폐율/용적률은 이름 매칭이 아니라 주소(PNU) 기반이라 이 문제의 영향을 받지 않는다** — 세대수/시공사만 이 리스크의 대상 | `app/services/matching.py` |
+| **kapt 데이터의 좌표 유무** | 여전히 미확인 — "반경 내 단지가 실거래에 의존해야만 잡힌다"는 한계는 남아있다 | `app/clients/kapt.py`, `app/services/search.py` |
+| **공급면적** | 이번 범위에서 제공하지 않는다 (세 kapt API·건축HUB 어디에도 공급면적 필드 자체가 없음 — 용적률/건폐율과 달리 이건 API를 더 찾아봐도 없었다) | 응답의 `warnings`에 항상 명시됨 |
+| **건폐율/용적률 조회는 그룹마다 외부 호출 2단계(카카오 주소검색+건축HUB)가 추가로 붙는다** | 결과 단지 수만큼 호출이 늘어나므로 반경을 넓게 잡거나 거래가 많은 지역을 조회하면 그만큼 응답이 느려진다. 총괄표제부에 레코드가 없는 단지(단일 동 단지 등)는 표제부로 자동 폴백하는데 이것도 호출 1회가 더 든다 | `app/services/search.py:_attach_building_ledger_info` |
 | **의존성 버전 고정** | 개발 시점 `pip install`로 fastapi 0.141.1 / starlette 1.4.1 / jinja2 3.1.6 조합을 확인했고, 이 조합에서 `Jinja2Templates.TemplateResponse`는 `(request, name, context)` 순서를 요구한다(구버전 `(name, {"request":...})` 방식이 아님 — 실제로 이 버그를 잡아서 고쳤다). 의존성을 큰 폭으로 올릴 때는 페이지가 렌더링되는지부터 확인할 것 | `app/routers/search.py`, `app/routers/settings.py` |
 | **경계 지역 반경 검색** | 반경이 인접 시군구까지 걸쳐도 지금은 중심좌표가 속한 시군구(`LAWD_CD`) 하나만 조회한다. 시군구 경계 근처를 클릭하면 실제로는 반경 안인데 다른 시군구라 빠지는 거래가 있을 수 있다 | `app/services/search.py:run_search` |
-| **네이버 지도 JS SDK는 도메인 화이트리스트가 별도로 필요** | 서버 쪽 지오코딩/역지오코딩은 도메인 제한이 없어 `NAVER_CLIENT_ID`를 그대로 재사용해도 잘 되지만, 브라우저에서 지도를 그리는 Web Dynamic Map은 NCP 콘솔의 **"Web 서비스 URL"에 요청 도메인이 등록되어 있어야** 한다. 안 되어 있으면 지도 자리에 `Authentication Failed`(에러코드 200) 메시지가 뜬다. 로컬 개발 시 `http://127.0.0.1:8080`/`http://localhost:8080`을, 배포 서버마다 그 서버의 실제 도메인/IP를 **NCP 콘솔 > AI·Application Service > Maps > 해당 Application > Web 서비스 URL**에 추가해야 한다 — 서버를 옮길 때마다 매번 잊기 쉬운 항목이라 명시해둔다 | `templates/index.html`(지도 로드), NCP 콘솔(코드 밖 설정) |
+| ~~네이버 지도 JS SDK 인증 실패~~ (해결됨) | Web Dynamic Map은 서버 지오코딩과 별개로 NCP 콘솔의 "Web 서비스 URL"에 요청 도메인이 등록되어 있어야 하는데, 도메인을 다 등록해도 계속 `Authentication Failed`(에러코드 200)가 났다. 원인은 도메인이 아니라 **스크립트 태그의 파라미터명**이었다 — SDK 내부 코드를 뜯어보니 예전 파라미터 `ncpClientId`는 지금 이 Application(신형 콘솔 체계)에서 막힌 인증 경로를 타고, 신형 파라미터 `ncpKeyId`로 바꾸니 바로 됐다. 다른 NCP Maps Application으로 옮길 때 이 증상이 재발하면 먼저 파라미터명부터 의심할 것 | `templates/index.html` |

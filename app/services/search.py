@@ -4,12 +4,12 @@ from math import atan2, cos, radians, sin, sqrt
 
 import httpx
 
-from app.clients import kakao, kapt, molit, naver
+from app.clients import building_ledger, kakao, kapt, molit, naver
 from app.config import get_radius_defaults
 from app.services.matching import normalize_apt_name
 
 _EARTH_RADIUS_KM = 6371.0
-_AREA_INFO_WARNING = "공급면적/용적률/건폐율은 이 서비스에서 제공되지 않습니다 (설계 단계에서 확인된 한계)"
+_SUPPLY_AREA_WARNING = "공급면적은 이 서비스에서 제공되지 않습니다 (설계 단계에서 확인된 한계)"
 
 
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -89,7 +89,8 @@ async def run_search(
             warnings.append("조건에 맞는 실거래가 없습니다")
 
         groups = await _group_with_kapt_info(nearby, legal["bjd_code"], client, warnings)
-        warnings.append(_AREA_INFO_WARNING)
+        await _attach_building_ledger_info(groups, client, warnings)
+        warnings.append(_SUPPLY_AREA_WARNING)
 
         return {
             "center": center,
@@ -129,15 +130,22 @@ async def _filter_by_radius(
     return nearby
 
 
-_KAPT_ERRORS = (RuntimeError, httpx.HTTPStatusError, httpx.RequestError)
+_UPSTREAM_ERRORS = (RuntimeError, httpx.HTTPStatusError, httpx.RequestError)
+
+
+def _describe_upstream_error(source: str, exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"{source} API 오류(엔드포인트 미검증 상태 - README 참고): {exc.response.status_code}"
+    if isinstance(exc, httpx.RequestError):
+        return f"{source} API 연결 실패"
+    return str(exc)
+
+
+_KAPT_ERRORS = _UPSTREAM_ERRORS
 
 
 def _describe_kapt_error(exc: Exception) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"kapt API 오류(엔드포인트 미검증 상태 - README 참고): {exc.response.status_code}"
-    if isinstance(exc, httpx.RequestError):
-        return "kapt API 연결 실패"
-    return str(exc)
+    return _describe_upstream_error("kapt", exc)
 
 
 async def _group_with_kapt_info(
@@ -167,8 +175,14 @@ async def _group_with_kapt_info(
                 "builder": None,
                 "completion_date": None,
                 "parking": None,
+                "coverage_ratio": None,
+                "floor_area_ratio": None,
+                "site_area_m2": None,
                 "rows": [],
                 "_kapt_code": None,
+                # 대표 도로명주소 - 건축HUB 조회(총괄표제부)를 위한 PNU 변환에 씀.
+                # 같은 그룹 안 거래는 전부 같은 건물이라 첫 거래 것만 있으면 충분하다.
+                "_road_address": trade["road_address"],
             },
         )
         group["rows"].append(
@@ -209,6 +223,41 @@ async def _group_with_kapt_info(
         group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
     result.sort(key=lambda g: g["kapt_name"])
     return result
+
+
+async def _attach_building_ledger_info(groups: list[dict], client: httpx.AsyncClient, warnings: list[str]) -> None:
+    """그룹별 대표 도로명주소로 건폐율/용적률(건축HUB 총괄표제부)을 붙인다.
+
+    카카오 주소검색(PNU 변환) + 건축HUB 조회 두 단계라 그룹 수만큼 외부 호출이
+    늘어난다 - 결과 단지가 많을수록 느려진다는 뜻. 실패는 kapt와 동일하게 절대
+    전체 요청을 죽이지 않고, 그 그룹만 건폐율/용적률 없이 넘어간다. 같은 종류의
+    에러 메시지가 그룹 수만큼 중복되지 않도록 한 번만 warnings에 남긴다.
+    """
+    seen_warnings: set[str] = set()
+
+    def _warn_once(message: str) -> None:
+        if message not in seen_warnings:
+            seen_warnings.add(message)
+            warnings.append(message)
+
+    for group in groups:
+        road_address = group.pop("_road_address", None)
+        if not road_address:
+            continue
+        try:
+            jibun = await kakao.resolve_jibun(road_address, client)
+            if not jibun:
+                continue
+            ledger = await building_ledger.fetch_recap_title(
+                jibun["sigungu_cd"], jibun["bjdong_cd"], jibun["plat_gb_cd"], jibun["bun"], jibun["ji"], client
+            )
+        except _UPSTREAM_ERRORS as exc:
+            _warn_once(_describe_upstream_error("건축HUB 건축물대장", exc))
+            continue
+        if ledger:
+            group["coverage_ratio"] = ledger["coverage_ratio"]
+            group["floor_area_ratio"] = ledger["floor_area_ratio"]
+            group["site_area_m2"] = ledger["site_area_m2"]
 
 
 def _empty_result(center: dict | None, start_date: str, end_date: str, radius_km: float, warnings: list[str]) -> dict:

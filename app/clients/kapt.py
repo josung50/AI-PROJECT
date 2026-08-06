@@ -4,21 +4,20 @@ import httpx
 
 from app.config import get_setting
 
-# data.go.kr은 같은 서비스도 v1/v2/v3 등으로 버전을 올리며 실제 요청 URL이 종종 바뀐다.
-# 아래 기본값은 공개 웹 검색(공식 Swagger 콘솔은 로그인 필요라 직접 확인 불가)으로
-# 교차 확인한 후보 엔드포인트다. 신뢰도는 둘이 다르다:
-#   - KAPT_BASIS_URL: 독립된 두 출처(블로그 예제 + 서비스 설명)가 서로 다른 검색에서
-#     동일한 URL을 제시해 일치했다 - 비교적 신뢰도 높음.
-#   - KAPT_LIST_URL: 경로(AptListService/getLegaldongAptList)는 여러 출처가 일치했지만,
-#     법정동코드를 넘기는 요청 파라미터명이 출처마다 "loadCode" 또는 "bjdCode"로 서로
-#     달라 확정하지 못했다 - 그래서 fetch_complex_list()가 두 이름을 한 요청에 같이
-#     보내는 방어적 처리를 한다(정부 API는 대개 모르는 파라미터를 무시하므로 안전함).
-# 실제 승인받은 활용신청과 다를 수 있으니 data.go.kr "마이페이지 > 활용신청
-# 상세보기"(로그인 필요, Swagger "Try it out"으로 즉시 검증 가능)에서 확인하고,
-# 다르면 .env의 KAPT_LIST_URL / KAPT_BASIS_URL로 덮어쓸 것.
-# (README "알려진 리스크" 참고 - 검증 안 된 상태로 두면 조용히 404/오류가 날 수 있다)
-DEFAULT_KAPT_LIST_URL = "https://apis.data.go.kr/1611000/AptListService/getLegaldongAptList"
-DEFAULT_KAPT_BASIS_URL = "https://apis.data.go.kr/1613000/AptBasisInfoServiceV3/getAphusBassInfoV3"
+# 아래 세 엔드포인트는 실제 발급받은 서비스키로 직접 호출해서 검증했다
+# (data.go.kr 공식 Swagger 콘솔은 로그인 필요라 못 열었지만, 각 데이터셋
+# 상세페이지의 raw HTML에 서버 렌더링된 Swagger 스펙이 있어서 거기서 정확한
+# 서비스명/오퍼레이션명을 확인한 뒤 실제로 호출해 데이터를 받아봤다):
+#   - 단지목록: AptListService(구버전)가 아니라 AptListService3, bjdCode 파라미터
+#     확인(loadCode 아님).
+#   - 기본정보: AptBasisInfoServiceV3/V2가 아니라 V4(getAphusBassInfoV4). 세대수/
+#     시공사/준공일자는 있지만 주차대수 필드는 여기 없다.
+#   - 상세정보: 기본정보와 같은 서비스(AptBasisInfoServiceV4)의 다른 오퍼레이션인
+#     getAphusDtlInfoV4에 주차대수(kaptdPcnt/kaptdPcntu)가 있다 - 기본정보 하나로
+#     다 될 줄 알았는데 실제로는 호출을 2번 해야 한다.
+DEFAULT_KAPT_LIST_URL = "https://apis.data.go.kr/1613000/AptListService3/getLegaldongAptList3"
+DEFAULT_KAPT_BASIS_URL = "https://apis.data.go.kr/1613000/AptBasisInfoServiceV4/getAphusBassInfoV4"
+DEFAULT_KAPT_DETAIL_URL = "https://apis.data.go.kr/1613000/AptBasisInfoServiceV4/getAphusDtlInfoV4"
 
 
 def _list_url() -> str:
@@ -29,6 +28,10 @@ def _basis_url() -> str:
     return os.environ.get("KAPT_BASIS_URL", DEFAULT_KAPT_BASIS_URL)
 
 
+def _detail_url() -> str:
+    return os.environ.get("KAPT_DETAIL_URL", DEFAULT_KAPT_DETAIL_URL)
+
+
 def _require_key() -> str:
     api_key = get_setting("KAPT_API_KEY")
     if not api_key:
@@ -37,19 +40,12 @@ def _require_key() -> str:
 
 
 async def fetch_complex_list(bjd_code: str, client: httpx.AsyncClient) -> list[dict]:
-    """법정동코드(10자리)로 그 동네에 등록된 공동주택 단지 목록(kaptCode+kaptName)을 가져온다.
-
-    법정동코드 파라미터명이 "bjdCode"인지 "loadCode"인지 출처마다 엇갈려서 확정하지
-    못했다(DEFAULT_KAPT_LIST_URL 위 주석 참고) - 두 이름을 한 요청에 같이 보내서
-    실제 파라미터명이 무엇이든 동작하게 방어한다. 실제 키로 검증되면 이 방어 코드는
-    지워도 된다.
-    """
+    """법정동코드(10자리)로 그 동네에 등록된 공동주택 단지 목록(kaptCode+kaptName)을 가져온다."""
     response = await client.get(
         _list_url(),
         params={
             "serviceKey": _require_key(),
             "bjdCode": bjd_code,
-            "loadCode": bjd_code,
             "numOfRows": 500,
             "pageNo": 1,
             "_type": "json",
@@ -68,8 +64,14 @@ async def fetch_complex_list(bjd_code: str, client: httpx.AsyncClient) -> list[d
 async def fetch_complex_basis(kapt_code: str, client: httpx.AsyncClient) -> dict | None:
     """단지코드(kaptCode)로 세대수/시공사/준공일자(사용승인일)/주차대수를 가져온다.
 
-    공급면적/용적률/건폐율은 이 API에 없다 (사전 검토 결론) - 호출부가 warnings/
-    limitations에 그 사실을 명시해야 사용자가 "빠진 데이터"로 오해하지 않는다.
+    기본정보(getAphusBassInfoV4) + 상세정보(getAphusDtlInfoV4) 두 API를 합쳐야
+    완성된다 - 세대수/시공사/준공일자는 기본정보에, 주차대수는 상세정보에만 있다.
+    상세정보 호출이 실패해도 기본정보는 이미 얻었으니 주차대수만 빈 채로 반환한다
+    (전체를 실패 처리하지 않는다).
+
+    공급면적/용적률/건폐율은 이 두 API 어디에도 없다 (사전 검토 결론, 용적률/건폐율은
+    building_ledger.py가 별도로 담당) - 호출부가 warnings에 그 사실을 명시해야
+    사용자가 "빠진 데이터"로 오해하지 않는다.
     """
     response = await client.get(
         _basis_url(),
@@ -82,8 +84,7 @@ async def fetch_complex_basis(kapt_code: str, client: httpx.AsyncClient) -> dict
         return None
 
     household_count = _to_int(item.get("kaptdaCnt"))
-    ground = _to_int(item.get("kaptdPcnt"))
-    underground = _to_int(item.get("kaptdPcntu"))
+    ground, underground = await _fetch_parking(kapt_code, client)
     total = None
     if ground is not None or underground is not None:
         total = (ground or 0) + (underground or 0)
@@ -101,6 +102,22 @@ async def fetch_complex_basis(kapt_code: str, client: httpx.AsyncClient) -> dict
             "per_household": round(total / household_count, 2) if total and household_count else None,
         },
     }
+
+
+async def _fetch_parking(kapt_code: str, client: httpx.AsyncClient) -> tuple[int | None, int | None]:
+    try:
+        response = await client.get(
+            _detail_url(),
+            params={"serviceKey": _require_key(), "kaptCode": kapt_code, "_type": "json"},
+            timeout=30.0,
+        )
+        response.raise_for_status()
+        item = response.json().get("response", {}).get("body", {}).get("item")
+    except httpx.HTTPError:
+        return None, None
+    if not item:
+        return None, None
+    return _to_int(item.get("kaptdPcnt")), _to_int(item.get("kaptdPcntu"))
 
 
 def _to_int(value) -> int | None:

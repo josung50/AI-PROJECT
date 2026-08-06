@@ -22,6 +22,9 @@ class ApartmentGroup(BaseModel):
     builder: str | None = None
     completion_date: str | None = None
     parking: ParkingInfo | None = None
+    coverage_ratio: float | None = None
+    floor_area_ratio: float | None = None
+    site_area_m2: float | None = None
     rows: list[TransactionRow]
 
 

@@ -200,6 +200,12 @@
       const perHh = group.parking.per_household;
       metaParts.push(`주차대수 ${group.parking.total}대` + (perHh ? ` (세대당 ${perHh})` : ""));
     }
+    if (group.coverage_ratio !== null && group.coverage_ratio !== undefined) {
+      metaParts.push(`건폐율 ${group.coverage_ratio}%`);
+    }
+    if (group.floor_area_ratio !== null && group.floor_area_ratio !== undefined) {
+      metaParts.push(`용적률 ${group.floor_area_ratio}%`);
+    }
     header.innerHTML = `<div class="text">
         <div class="name">${group.kapt_name}</div>
         ${metaParts.length ? `<div class="meta">${metaParts.join(" · ")}</div>` : `<div class="meta">공동주택 기본정보 매칭 안 됨</div>`}

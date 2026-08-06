@@ -44,7 +44,7 @@ docker compose up --build
 GET /            검색 페이지 (templates/index.html - 네이버 지도 + 폼 + 결과표)
 POST /api/search 검색 실행 (routers/search.py, 업스트림 에러를 502로 변환)
   └─ services/search.py:run_search()  (오케스트레이션, 유일한 검색 진입점)
-       └─ clients/  (카카오/네이버/MOLIT/kapt 각각의 httpx 래퍼)
+       └─ clients/  (카카오/네이버/MOLIT/kapt/building_ledger 각각의 httpx 래퍼)
 ```
 
 - 검색 조건이 아파트명이든 도로명주소든 지도 클릭 좌표든 **전부 `run_search()`
@@ -67,10 +67,23 @@ POST /api/search 검색 실행 (routers/search.py, 업스트림 에러를 502로
 
 ## 알려진 함정 (요약 — 전체는 README 참고)
 
-- kapt API 엔드포인트(`app/clients/kapt.py`의 `DEFAULT_KAPT_*_URL`)는 조사 시점
-  후보값이라 실제 승인된 활용신청과 다를 수 있다.
-- 네이버 Reverse Geocoding 응답 파싱(`app/clients/naver.py`)은 실제 호출로
-  검증되지 않았다.
+- **kapt/건축HUB 엔드포인트는 실키로 검증 완료** (`app/clients/kapt.py`,
+  `app/clients/building_ledger.py`) — data.go.kr 데이터셋 상세페이지의 raw
+  HTML에 서버 렌더링된 Swagger 스펙이 그대로 박혀 있어서(로그인 없이 `curl`로도
+  보임) 거기서 정확한 서비스명/오퍼레이션명을 뽑아냈다. 새 data.go.kr API를
+  또 추가할 일이 있으면 이 방법(`curl -A "Mozilla/5.0" https://www.data.go.kr/data/{id}/openapi.do`
+  → `grep`으로 `"paths":{...}`, `"host":...`, `gwSvcNm` 찾기)을 재사용할 것 —
+  단순히 웹 검색해서 나온 URL을 믿지 말고 실제로 호출해서 `NO_OPENAPI_SERVICE_ERROR`
+  가 나는지부터 확인하는 습관이 이번에 확실히 도움이 됐다.
+- kapt는 API 하나로 안 끝난다 — 기본정보(세대수/시공사/준공일자)와 상세정보
+  (주차대수)가 서로 다른 오퍼레이션이다. 건축HUB는 총괄표제부에 레코드가 없는
+  단지(단일 동 등)가 흔해서 표제부로 폴백해야 한다. 둘 다 `app/clients/kapt.py`,
+  `app/clients/building_ledger.py`의 모듈 docstring에 이유가 적혀 있다.
+- 네이버 Reverse Geocoding 응답 파싱은 실제 검색에서 legal_dong이 매번 정확히
+  나와서 간접 검증됐다(전국 예외 케이스까지 확인한 건 아님).
+- 네이버 지도 JS SDK는 `ncpKeyId` 파라미터를 써야 한다 — 예전 이름 `ncpClientId`는
+  같은 키/도메인 화이트리스트로도 `Authentication Failed`가 난다. 실제로 겪고
+  고쳤다(`templates/index.html`).
 - Starlette의 `Jinja2Templates.TemplateResponse`는 이 프로젝트가 쓰는 버전에서
   `(request, name, context)` 순서를 요구한다. 예전 방식 `(name, {"request":...})`으로
   쓰면 조용히 깨지지 않고 "unhashable dict" TypeError로 즉시 드러나긴 하지만,
