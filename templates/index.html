@@ -46,10 +46,25 @@
   .warning-list { background: #fff8e1; border: 1px solid #ffe082; border-radius: 6px; padding: 10px 14px; margin-top: 12px; font-size: 0.85rem; }
   .warning-list ul { margin: 4px 0 0; padding-left: 18px; }
 
-  .group-card { border: 1px solid #ddd; border-radius: 8px; margin-top: 16px; overflow: hidden; }
-  .group-header { background: #f5f7fa; padding: 10px 14px; }
+  .results-toolbar { margin-top: 16px; font-size: 0.85rem; }
+  .results-toolbar button {
+    background: none; border: 1px solid #ccc; border-radius: 4px;
+    padding: 4px 10px; margin-right: 6px; cursor: pointer; font-size: 0.82rem;
+  }
+
+  .group-card { border: 1px solid #ddd; border-radius: 8px; margin-top: 10px; overflow: hidden; }
+  .group-header {
+    background: #f5f7fa; padding: 10px 14px; cursor: pointer;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    list-style: none;
+  }
+  .group-header::-webkit-details-marker { display: none; }
+  .group-header::before { content: "▶"; font-size: 0.7rem; color: #888; flex-shrink: 0; }
+  .group-card[open] > .group-header::before { content: "▼"; }
+  .group-header .text { flex: 1; min-width: 0; }
   .group-header .name { font-weight: 700; font-size: 1.05rem; }
   .group-header .meta { font-size: 0.82rem; color: #555; margin-top: 2px; }
+  .group-header .count-badge { font-size: 0.78rem; color: #555; background: #eee; border-radius: 10px; padding: 2px 9px; flex-shrink: 0; }
 
   table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
   th, td { padding: 6px 12px; text-align: right; border-top: 1px solid #eee; }
@@ -169,10 +184,13 @@
   }
 
   function renderGroup(group) {
-    const card = document.createElement("div");
+    // <details>/<summary>는 브라우저 기본 접기/펼치기를 그대로 쓸 수 있어 별도
+    // 토글 JS 없이 클릭만으로 동작한다 - 결과가 많을 때 스크롤 부담을 줄이려고
+    // 기본값은 접힌 상태(open 속성 없음)로 시작한다.
+    const card = document.createElement("details");
     card.className = "group-card";
 
-    const header = document.createElement("div");
+    const header = document.createElement("summary");
     header.className = "group-header";
     const metaParts = [];
     if (group.household_count) metaParts.push(`세대수 ${group.household_count.toLocaleString("ko-KR")}`);
@@ -182,8 +200,11 @@
       const perHh = group.parking.per_household;
       metaParts.push(`주차대수 ${group.parking.total}대` + (perHh ? ` (세대당 ${perHh})` : ""));
     }
-    header.innerHTML = `<div class="name">${group.kapt_name}</div>` +
-      (metaParts.length ? `<div class="meta">${metaParts.join(" · ")}</div>` : `<div class="meta">공동주택 기본정보 매칭 안 됨</div>`);
+    header.innerHTML = `<div class="text">
+        <div class="name">${group.kapt_name}</div>
+        ${metaParts.length ? `<div class="meta">${metaParts.join(" · ")}</div>` : `<div class="meta">공동주택 기본정보 매칭 안 됨</div>`}
+      </div>
+      <div class="count-badge">${group.rows.length}건</div>`;
     card.appendChild(header);
 
     const table = document.createElement("table");
@@ -220,9 +241,27 @@
 
     if (!data.groups || data.groups.length === 0) return;
 
+    const toolbar = document.createElement("div");
+    toolbar.className = "results-toolbar";
+    const expandAllBtn = document.createElement("button");
+    expandAllBtn.type = "button";
+    expandAllBtn.textContent = "전체 펼치기";
+    const collapseAllBtn = document.createElement("button");
+    collapseAllBtn.type = "button";
+    collapseAllBtn.textContent = "전체 접기";
+    toolbar.appendChild(expandAllBtn);
+    toolbar.appendChild(collapseAllBtn);
+    resultsEl.appendChild(toolbar);
+
+    const cards = [];
     for (const group of data.groups) {
-      resultsEl.appendChild(renderGroup(group));
+      const card = renderGroup(group);
+      cards.push(card);
+      resultsEl.appendChild(card);
     }
+
+    expandAllBtn.addEventListener("click", () => cards.forEach(c => { c.open = true; }));
+    collapseAllBtn.addEventListener("click", () => cards.forEach(c => { c.open = false; }));
   }
 
   document.getElementById("searchForm").addEventListener("submit", async function (e) {
