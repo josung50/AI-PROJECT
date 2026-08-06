@@ -1,0 +1,221 @@
+import asyncio
+from datetime import date
+from math import atan2, cos, radians, sin, sqrt
+
+import httpx
+
+from app.clients import kakao, kapt, molit, naver
+from app.config import get_radius_defaults
+from app.services.matching import normalize_apt_name
+
+_EARTH_RADIUS_KM = 6371.0
+_AREA_INFO_WARNING = "공급면적/용적률/건폐율은 이 서비스에서 제공되지 않습니다 (설계 단계에서 확인된 한계)"
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    dlat, dlon = radians(lat2 - lat1), radians(lon2 - lon1)
+    a = sin(dlat / 2) ** 2 + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
+    return 2 * _EARTH_RADIUS_KM * atan2(sqrt(a), sqrt(1 - a))
+
+
+def _months_between(start: date, end: date) -> list[str]:
+    months = []
+    cursor = date(start.year, start.month, 1)
+    while cursor <= end:
+        months.append(cursor.strftime("%Y%m"))
+        cursor = date(cursor.year + 1, 1, 1) if cursor.month == 12 else date(cursor.year, cursor.month + 1, 1)
+    return months
+
+
+async def run_search(
+    query: str | None,
+    lat: float | None,
+    lon: float | None,
+    start_date: str,
+    end_date: str,
+    radius_km: float,
+) -> dict:
+    """검색 조건 3종(아파트명/도로명/좌표) 중 무엇으로 들어왔든 결국 "중심좌표 + 기간 +
+    반경" 하나의 조건으로 합쳐서 처리한다 - 세 검색방식이 결과적으로 동일한 로직을
+    타야 한다는 게 이 서비스 설계의 핵심 요구사항이다.
+
+    반환값은 아파트(단지)별로 그룹핑하고, 그룹 안에서는 전용면적 -> 거래일자 순으로
+    정렬한 거래 목록이다. 각 그룹에는 kapt 매칭이 되면 세대수/시공사/준공일자/
+    주차대수를 같이 붙인다.
+    """
+    warnings: list[str] = []
+
+    async with httpx.AsyncClient() as client:
+        if lat is None or lon is None:
+            if not query or not query.strip():
+                raise ValueError("아파트명/도로명주소 또는 좌표 중 하나는 필요합니다")
+            road_address = await kakao.resolve_to_road_address(query, client)
+            if not road_address:
+                return _empty_result(None, start_date, end_date, radius_km, [f"'{query}'로 주소를 찾을 수 없습니다"])
+            coords = await naver.geocode(road_address, client)
+            if not coords:
+                return _empty_result(None, start_date, end_date, radius_km, ["주소는 찾았지만 좌표 변환(지오코딩)에 실패했습니다"])
+            lat, lon = coords
+
+        legal = await naver.reverse_geocode_legal_dong(lat, lon, client)
+        if not legal or not legal.get("bjd_code"):
+            center = {"lat": lat, "lon": lon, "legal_dong": None}
+            return _empty_result(center, start_date, end_date, radius_km, ["좌표에서 법정동코드를 확인하지 못했습니다"])
+        lawd_cd = legal["bjd_code"][:5]
+        center = {"lat": lat, "lon": lon, "legal_dong": legal.get("legal_dong_name")}
+
+        start = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+        if start > end:
+            start, end = end, start
+
+        deal_ymd_list = _months_between(start, end)
+        monthly_results = await asyncio.gather(
+            *(molit.fetch_monthly_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list),
+            return_exceptions=True,
+        )
+        all_trades: list[dict] = []
+        for result in monthly_results:
+            if isinstance(result, list):
+                all_trades.extend(result)
+            elif isinstance(result, Exception):
+                warnings.append(f"실거래 월별 조회 중 일부 실패: {result}")
+
+        start_iso, end_iso = start.isoformat(), end.isoformat()
+        in_range = [t for t in all_trades if t["deal_date"] and start_iso <= t["deal_date"] <= end_iso]
+
+        nearby = await _filter_by_radius(in_range, lat, lon, radius_km, client)
+        if not nearby:
+            warnings.append("조건에 맞는 실거래가 없습니다")
+
+        groups = await _group_with_kapt_info(nearby, legal["bjd_code"], client, warnings)
+        warnings.append(_AREA_INFO_WARNING)
+
+        return {
+            "center": center,
+            "period": {"start": start_iso, "end": end_iso},
+            "radius_km": radius_km,
+            "groups": groups,
+            "warnings": warnings,
+        }
+
+
+async def _filter_by_radius(
+    trades: list[dict], lat: float, lon: float, radius_km: float, client: httpx.AsyncClient
+) -> list[dict]:
+    """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
+    묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다."""
+    _, max_geocode = get_radius_defaults()
+
+    unique_roads = list(dict.fromkeys(t["road_address"] for t in trades if t["road_address"]))[:max_geocode]
+    semaphore = asyncio.Semaphore(10)
+
+    async def _geocode(road: str):
+        async with semaphore:
+            coords = await naver.geocode(road, client)
+            return road, coords
+
+    geocoded_pairs = await asyncio.gather(*(_geocode(road) for road in unique_roads))
+    geocoded: dict[str, tuple[float, float]] = {road: coords for road, coords in geocoded_pairs if coords}
+
+    nearby = []
+    for trade in trades:
+        coords = geocoded.get(trade["road_address"])
+        if not coords:
+            continue
+        distance_km = _haversine_km(lat, lon, coords[0], coords[1])
+        if distance_km <= radius_km:
+            nearby.append({**trade, "distance_km": round(distance_km, 3)})
+    return nearby
+
+
+_KAPT_ERRORS = (RuntimeError, httpx.HTTPStatusError, httpx.RequestError)
+
+
+def _describe_kapt_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"kapt API 오류(엔드포인트 미검증 상태 - README 참고): {exc.response.status_code}"
+    if isinstance(exc, httpx.RequestError):
+        return "kapt API 연결 실패"
+    return str(exc)
+
+
+async def _group_with_kapt_info(
+    trades: list[dict], bjd_code: str, client: httpx.AsyncClient, warnings: list[str]
+) -> list[dict]:
+    """kapt(공동주택 단지목록/기본정보) 조회가 실패해도 실거래 결과 자체는 이미
+    확보했으니 전체 요청을 502로 죽이지 않는다 - warnings에 남기고 건축물정보
+    없이(household_count 등 None) 계속 진행한다. kapt 엔드포인트가 아직 실키로
+    검증되지 않은 상태(README "알려진 리스크" 참고)라 이 폴백이 특히 중요하다.
+    """
+    complex_list: list[dict] = []
+    try:
+        complex_list = await kapt.fetch_complex_list(bjd_code, client)
+    except _KAPT_ERRORS as exc:
+        warnings.append(_describe_kapt_error(exc))
+
+    groups: dict[str, dict] = {}
+    basis_cache: dict[str, dict | None] = {}
+
+    for trade in trades:
+        key = normalize_apt_name(trade["apt_name"]) or trade["road_address"]
+        group = groups.setdefault(
+            key,
+            {
+                "kapt_name": trade["apt_name"] or trade["road_address"],
+                "household_count": None,
+                "builder": None,
+                "completion_date": None,
+                "parking": None,
+                "rows": [],
+                "_kapt_code": None,
+            },
+        )
+        group["rows"].append(
+            {
+                "area_m2": trade["area_m2"],
+                "deal_date": trade["deal_date"],
+                "price_10k_won": trade["price_10k_won"],
+                "floor": trade["floor"],
+                "distance_km": trade["distance_km"],
+            }
+        )
+
+        if group["_kapt_code"] is None:
+            matched = next((c for c in complex_list if normalize_apt_name(c.get("kapt_name", "")) == key), None)
+            if matched and matched.get("kapt_code"):
+                group["_kapt_code"] = matched["kapt_code"]
+
+    for group in groups.values():
+        kapt_code = group.pop("_kapt_code", None)
+        if not kapt_code:
+            continue
+        if kapt_code not in basis_cache:
+            try:
+                basis_cache[kapt_code] = await kapt.fetch_complex_basis(kapt_code, client)
+            except _KAPT_ERRORS as exc:
+                warnings.append(_describe_kapt_error(exc))
+                basis_cache[kapt_code] = None
+        basis = basis_cache[kapt_code]
+        if basis:
+            group["kapt_name"] = basis["kapt_name"] or group["kapt_name"]
+            group["household_count"] = basis["household_count"]
+            group["builder"] = basis["builder"]
+            group["completion_date"] = basis["completion_date"]
+            group["parking"] = basis["parking"]
+
+    result = list(groups.values())
+    for group in result:
+        group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
+    result.sort(key=lambda g: g["kapt_name"])
+    return result
+
+
+def _empty_result(center: dict | None, start_date: str, end_date: str, radius_km: float, warnings: list[str]) -> dict:
+    return {
+        "center": center,
+        "period": {"start": start_date, "end": end_date},
+        "radius_km": radius_km,
+        "groups": [],
+        "warnings": warnings,
+    }

@@ -8,59 +8,46 @@ class ParkingInfo(BaseModel):
     per_household: float | None = None
 
 
-class ComplexInfo(BaseModel):
-    kapt_code: str | None = None
-    kapt_name: str | None = None
+class TransactionRow(BaseModel):
+    area_m2: float
+    deal_date: str
+    price_10k_won: int
+    floor: int | None = None
+    distance_km: float
+
+
+class ApartmentGroup(BaseModel):
+    kapt_name: str
     household_count: int | None = None
     builder: str | None = None
     completion_date: str | None = None
     parking: ParkingInfo | None = None
+    rows: list[TransactionRow]
 
 
-class TransactionRecord(BaseModel):
-    date: str
-    price_10k_won: int
-    area_m2: float
-    floor: int | None = None
-
-
-class TransactionSummary(BaseModel):
-    period: str
-    count: int
-    avg_price_10k_won: float | None = None
-    avg_price_per_pyeong: float | None = None
-    recent: list[TransactionRecord] = []
-
-
-class SummaryResponse(BaseModel):
-    resolved_address: str | None = None
-    matched_complex: ComplexInfo | None = None
-    transactions: TransactionSummary | None = None
-    warnings: list[str] = []
-
-
-class RadiusCenter(BaseModel):
+class SearchCenter(BaseModel):
     lat: float
     lon: float
     legal_dong: str | None = None
 
 
-class RadiusComplexEntry(BaseModel):
-    kapt_name: str | None = None
-    household_count: int | None = None
-    transaction_summary: TransactionSummary | None = None
+class SearchPeriod(BaseModel):
+    start: str
+    end: str
 
 
-class RadiusAggregate(BaseModel):
-    total_household_count: int | None = None
-    avg_completion_year: float | None = None
-    builder_distribution: dict[str, int] = {}
-    transaction_avg_price_per_pyeong: float | None = None
+class SearchRequest(BaseModel):
+    query: str | None = None
+    lat: float | None = None
+    lon: float | None = None
+    start_date: str
+    end_date: str
+    radius_km: float
 
 
-class RadiusSummaryResponse(BaseModel):
-    center: RadiusCenter
-    complex_count: int
-    complexes: list[RadiusComplexEntry]
-    aggregate: RadiusAggregate
-    limitations: list[str] = []
+class SearchResponse(BaseModel):
+    center: SearchCenter | None = None
+    period: SearchPeriod
+    radius_km: float
+    groups: list[ApartmentGroup] = []
+    warnings: list[str] = []

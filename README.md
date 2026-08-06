@@ -1,42 +1,36 @@
 # apt-summary-service
 
-아파트명 또는 도로명주소, 혹은 좌표+반경을 입력받아 **국토교통부 실거래가**와
-**공동주택(단지) 기본정보**를 요약·합산해서 JSON으로 돌려주는 독립 REST 서비스.
+아파트명/도로명주소를 입력하거나 지도를 클릭해서 좌표를 찍고, 조회기간(시작일~종료일)과
+반경을 설정하면 **국토교통부 실거래가**와 **공동주택(단지) 기본정보**를 아파트별·
+전용면적별로 정리해서 보여주는 독립 웹 애플리케이션.
 
-챗봇/LLM tool-calling이나 MCP 프로토콜을 전혀 쓰지 않는다 — 순수하게 공공 API를
-직접 호출하고 pandas 없이 파이썬 표준 집계로 요약한다. Docker 이미지 하나로 어느
+챗봇/LLM tool-calling이나 MCP 프로토콜을 전혀 쓰지 않는다 — 브라우저에서 검색폼을
+채우면 서버가 공공 API를 직접 호출해서 결과 표를 그린다. Docker 이미지 하나로 어느
 서버에든 즉시 배포해서 재사용하는 것을 목표로 만들어졌다.
 
 ## 이 저장소와 OGD_Integrated View의 관계
 
-**완전히 독립된 별도 프로젝트다.** 코드/모듈을 공유하지 않는다. `OGD_Integrated
-View` 대시보드의 새 탭은 이 서비스가 뜬 URL에 HTTP로 `GET /summary`,
-`GET /summary/radius`를 호출해서 결과를 표로 렌더링만 한다 — 그 반대(이 서비스가
-대시보드 코드를 참조하는 것)는 없다. 이 서비스가 죽어도 대시보드 나머지 기능에는
-영향이 없어야 한다는 게 이 경계를 나눈 이유다.
-
-`app/clients/molit.py`의 MOLIT XML API 호출 방식은 `OGD_Integrated
-View/vendor/A2A-MCP-RealEstate`에서 이미 운영 검증된 방식을 참고해서 새로
-작성했다(코드 재사용이 아니라 검증된 지식만 참고) — XML 태그 파싱, 도로명 조립
-로직 등.
+**완전히 독립된 별도 프로젝트다.** 코드/모듈을 공유하지 않는다. 이 서비스는
+`OGD_Integrated View` 대시보드와 무관하게 그 자체로 완결된 웹 페이지를 제공한다
+(브라우저로 이 서비스의 URL을 직접 열어서 쓴다). `app/clients/molit.py`의 MOLIT
+XML API 호출 방식은 `OGD_Integrated View/vendor/A2A-MCP-RealEstate`에서 이미
+운영 검증된 방식을 참고해서 새로 작성했다(코드 재사용이 아니라 검증된 지식만
+참고) — XML 태그 파싱, 도로명 조립 로직 등.
 
 ## 아키텍처
 
 ```
-                 ┌───────────────────────────────────┐
-클라이언트 ──────▶│  FastAPI (app/main.py)              │
-(대시보드 탭 등)   │   ├─ GET  /summary        (흐름 A)   │
-                 │   ├─ GET  /summary/radius  (흐름 B)   │
-                 │   ├─ GET  /health                    │
-                 │   └─ GET/POST /settings  (HTML 폼)    │
-                 └───────────────┬───────────────────────┘
-                                 │
-                 ┌───────────────┴───────────────────────┐
-                 │  services/  (오케스트레이션)             │
-                 │   ├─ text_lookup.py    (흐름 A)         │
-                 │   ├─ radius_lookup.py  (흐름 B)         │
-                 │   └─ matching.py       (아파트명 매칭)   │
-                 └───────────────┬───────────────────────┘
+브라우저 ───────▶ GET  /            검색 페이지 (Jinja2 + 네이버 지도 JS SDK + 순수 JS)
+         ◀────── POST /api/search   검색 실행 (fetch, 같은 페이지 안에서 호출)
+                 GET/POST /settings API 키 입력 화면
+                 GET  /health
+
+                 ┌───────────────────────────────────────┐
+                 │  services/search.py  (오케스트레이션)    │
+                 │   run_search(): 검색 조건 3종을 "중심좌표 │
+                 │   + 기간 + 반경" 하나의 로직으로 통합 처리 │
+                 │   matching.py: 아파트명 정규화/매칭       │
+                 └───────────────┬─────────────────────────┘
                                  │
                  ┌───────────────┴───────────────────────┐
                  │  clients/  (외부 API 래퍼, httpx)        │
@@ -47,40 +41,35 @@ View/vendor/A2A-MCP-RealEstate`에서 이미 운영 검증된 방식을 참고�
                  └─────────────────────────────────────────┘
 ```
 
-### 흐름 A — `GET /summary?query=`(아파트명 또는 도로명주소)
+### 검색 흐름 (`services/search.py:run_search`)
 
-1. **카카오** 키워드검색으로 입력을 도로명주소로 정규화한다. 네이버 지오코더는
-   도로명/지번 주소 문자열만 인식하고 장소명(단지명) 검색을 지원하지 않기 때문에
-   이 단계가 필수다.
-2. **네이버** Geocoding으로 그 도로명주소를 좌표로 변환한다.
-3. **네이버** Reverse Geocoding(`orders=legalcode`)으로 좌표에서 10자리
-   법정동코드를 얻는다. 앞 5자리가 MOLIT/kapt API에서 쓰는 시군구코드(`LAWD_CD`)다.
-4. **MOLIT** 실거래가 API로 그 시군구의 최근 N개월 거래를 월별로 동시 조회한 뒤,
-   입력 도로명주소의 마지막 두 토큰(도로명+번지)이 포함된 거래만 필터링한다 — 이
-   API 자체엔 주소 필터 파라미터가 없어서 반드시 클라이언트 사이드로 걸러야 한다.
-5. **kapt** 단지목록 API로 그 법정동의 단지 목록을 받아, 실거래 데이터의
-   아파트명(또는 입력값)과 이름 매칭(`services/matching.py`)해서 `kaptCode`를
-   특정하고, kapt 기본정보 API로 세대수·시공사·준공일자·주차대수를 가져온다.
-6. 실거래 요약(건수/평균가/평당가/최근 10건)과 건축물정보를 하나의 JSON으로
-   합쳐서 반환한다. 각 단계 실패는 전체 실패로 처리하지 않고 `warnings`에
-   담아서 부분 성공을 최대한 반환한다.
+세 가지 검색 조건(아파트명, 도로명주소, 지도 클릭 좌표) 중 어느 것으로 들어와도
+**결과적으로 동일한 로직**을 탄다 — "중심좌표를 하나 정하고, 그 반경 안의 실거래를
+찾는다"는 게 이 서비스의 유일한 검색 모델이다.
 
-### 흐름 B — `GET /summary/radius?lat=&lon=&radius_km=`
-
-1. **네이버** Reverse Geocoding으로 좌표 → 법정동코드.
-2. 그 시군구의 실거래 원자료를 월별로 가져온다.
-3. **구조적 제약**: 실거래/kapt 데이터 모두 좌표가 없다. 그래서 "반경 내 단지가
-   무엇인지"는 실거래 데이터에 의존해서 역으로 알아낼 수밖에 없다 — 같은
-   도로명(=같은 건물)의 중복 거래는 묶어서 도로명 단위로만 지오코딩(호출량 절약,
-   `MAX_GEOCODE_CALLS` 상한 준수)하고, 그 좌표와 중심점 사이 haversine 거리가
-   반경 이내인 거래만 채택한다.
-4. 반경 안으로 확인된 거래들을 정규화된 아파트명으로 그룹핑하고, 그룹별로 kapt
-   단지목록에서 이름 매칭해 기본정보를 붙인다.
-5. 세대수 합계, 시공사 분포, 실거래 평균 평당가 등을 집계해서 반환한다.
-
-   ⚠️ **한계**: 최근 실거래가 없는 단지는 좌표를 추정할 방법이 없어 반경 안에
-   있어도 결과에서 누락된다. kapt API 응답에 실제로 좌표 필드가 있는지 재확인되면
-   (README 하단 "알려진 리스크" 참고) 이 한계는 해소할 수 있다.
+1. **중심좌표 확보**
+   - 아파트명/도로명주소 입력 → **카카오** 키워드검색으로 도로명주소 정규화 →
+     **네이버** Geocoding으로 좌표 변환. (네이버 지오코더는 도로명/지번 주소
+     문자열만 인식하고 장소명 검색을 지원하지 않아 카카오 단계가 필수다.)
+   - 지도 클릭 → 브라우저가 이미 좌표를 알고 있으니 이 단계 생략.
+2. **네이버** Reverse Geocoding(`orders=legalcode`)으로 좌표 → 10자리 법정동코드.
+   앞 5자리가 MOLIT/kapt API의 시군구코드(`LAWD_CD`)다.
+3. 조회기간(시작일~종료일)이 걸치는 모든 월(`YYYYMM`)에 대해 **MOLIT** 실거래가
+   XML API를 동시에 호출해 그 시군구의 거래 전체를 가져온 뒤, 요청한 날짜 범위
+   안의 거래만 남긴다. 이 API 자체엔 주소/기간 필터 파라미터가 없어서(월 단위
+   스냅샷만 제공) 반드시 클라이언트 사이드로 걸러야 한다.
+4. **반경 필터링** — 실거래/kapt 데이터 모두 좌표가 없다는 게 이 서비스 전체에서
+   가장 중요한 제약이다. 그래서 "반경 내 거래"는 각 거래의 도로명을 지오코딩해서
+   좌표를 얻고 haversine 거리로 판정한다. 같은 도로명(=같은 건물)의 중복 거래는
+   묶어서 한 번만 지오코딩(`MAX_GEOCODE_CALLS` 상한 준수, 호출량 절약)한다.
+   ⚠️ 최근 거래가 없는 단지는 좌표를 추정할 방법이 없어 반경 안에 있어도 결과에서
+   누락될 수 있다 (아래 "알려진 리스크" 참고).
+5. 반경 안으로 확인된 거래를 **kapt** 단지목록에서 정규화된 아파트명으로 매칭해
+   `kaptCode`를 특정하고, kapt 기본정보 API로 세대수·시공사·준공일자·주차대수를
+   붙인다.
+6. 아파트(단지)별로 그룹핑하고, 그룹 안에서는 전용면적 → 거래일자 순으로 정렬해서
+   반환한다. 각 단계 실패는 전체 실패로 처리하지 않고 `warnings`에 담아 부분
+   성공을 최대한 반환한다.
 
 ## 디렉터리 구조
 
@@ -90,7 +79,7 @@ app/
 ├── config.py                설정값 조회 (.env + data/settings.json 오버레이)
 ├── settings_store.py        data/settings.json read/write, 마스킹
 ├── routers/
-│   ├── summary.py           GET /summary, GET /summary/radius, 업스트림 에러 처리
+│   ├── search.py            GET / (검색 페이지), POST /api/search, 업스트림 에러 처리
 │   └── settings.py          GET/POST /settings (인증 없는 HTML 폼)
 ├── clients/                 외부 API를 httpx로 직접 호출하는 얇은 래퍼들
 │   ├── kakao.py
@@ -98,13 +87,13 @@ app/
 │   ├── molit.py
 │   └── kapt.py
 ├── services/                오케스트레이션 + 도메인 로직
-│   ├── text_lookup.py
-│   ├── radius_lookup.py
-│   └── matching.py
+│   ├── search.py             검색 조건 3종을 통합 처리하는 유일한 진입점
+│   └── matching.py           아파트명 정규화/매칭
 └── models/
     └── schemas.py            Pydantic 요청/응답 모델
 templates/
-└── settings.html             /settings 화면 (Jinja2, 순수 HTML, 외부 CSS/JS 없음)
+├── index.html                검색 페이지 (네이버 지도 + 폼 + 결과표, 바닐라 JS)
+└── settings.html             /settings 화면
 data/
 └── settings.json             런타임 저장 설정 (git-ignored, 최초엔 없음)
 ```
@@ -125,31 +114,36 @@ data/
 열려 있다는 뜻이므로, 신뢰할 수 없는 네트워크에 그대로 노출하지 말고 내부망
 또는 리버스 프록시 단의 접근 제어와 함께 배포할 것.
 
-## API 엔드포인트
+**`NAVER_CLIENT_ID`는 두 곳에서 다르게 쓰인다**: 서버 쪽 지오코딩 호출의
+`X-NCP-APIGW-API-KEY-ID` 헤더로도 쓰이고, 검색 페이지(`GET /`)가 네이버 지도
+JS SDK를 로드할 때 `ncpClientId` 쿼리파라미터로 **브라우저에 그대로 노출**된다.
+NCP Maps Application은 원래 이 Client ID를 도메인 제한으로 보호하는 구조라
+노출 자체는 정상이다 — 하지만 `NAVER_CLIENT_SECRET`은 서버 쪽 호출에만 쓰이고
+절대 템플릿에 노출하면 안 된다 (`app/routers/search.py`의 `index()` 참고).
 
-### `GET /summary`
+## 검색 페이지 (`GET /`)
 
-| 파라미터 | 타입 | 필수 | 설명 |
-|---|---|---|---|
-| `query` | string | 예 | 아파트명 또는 도로명주소 |
-| `months` | int | 아니오 (기본 12) | 오늘 기준 역산 조회 개월수 |
+- 텍스트 입력(아파트명/도로명주소) 또는 지도 클릭 — 텍스트를 입력하면 지도 선택이
+  풀리고, 지도를 클릭하면 텍스트 입력이 비워진다(상호 배타적).
+- 조회 시작일/종료일(날짜 선택기, 기본값은 오늘 기준 최근 1년), 반경(km, 기본값은
+  `DEFAULT_RADIUS_KM`).
+- "조회" 클릭 시 `POST /api/search`를 호출해 결과를 같은 페이지에 표로 렌더링.
+  결과는 아파트(단지)별 카드로 나뉘고, 카드 헤더에 세대수/시공사/준공일자/주차대수
+  (매칭됐을 때만), 카드 본문에 전용면적·거래일자·거래금액·층·중심에서 거리 표.
+- `NAVER_CLIENT_ID`가 비어 있으면 지도 없이 텍스트 검색만 동작하도록 자동으로
+  안내 문구를 보여준다.
 
-응답 스키마는 `app/models/schemas.py:SummaryResponse` 참고. 핵심 필드:
-`resolved_address`, `matched_complex`(세대수/시공사/준공일자/주차대수),
-`transactions`(건수/평균가/평당가/최근 10건), `warnings`.
+## `POST /api/search` (페이지가 내부적으로 쓰는 API)
 
-### `GET /summary/radius`
+REST API를 외부에 제공하는 게 목적이 아니라 검색 페이지의 백엔드 호출이지만,
+`/docs`(Swagger UI)에서 스키마를 확인할 수 있다.
 
-| 파라미터 | 타입 | 필수 | 설명 |
-|---|---|---|---|
-| `lat`, `lon` | float | 예 | 중심 좌표 |
-| `radius_km` | float | 아니오 (기본 `DEFAULT_RADIUS_KM`) | 검색 반경 |
-| `months` | int | 아니오 (기본 12) | 실거래 조회 개월수 |
+요청 본문(`SearchRequest`): `query`(아파트명/도로명주소, 좌표와 양자택일) 또는
+`lat`+`lon`, 그리고 `start_date`/`end_date`(YYYY-MM-DD), `radius_km`.
 
-응답 스키마는 `RadiusSummaryResponse` 참고. `complexes`(반경 내 단지별 요약),
-`aggregate`(세대수 합계/시공사 분포/평균 평당가), `limitations` 포함.
-
-두 엔드포인트 모두 실행 중 API 문서는 `/docs`(Swagger UI)에서 확인 가능하다.
+응답(`SearchResponse`): `center`(중심좌표+법정동명), `period`, `radius_km`,
+`groups`(아파트별 카드 — `kapt_name`/`household_count`/`builder`/
+`completion_date`/`parking`/`rows`), `warnings`.
 
 ## 로컬 개발
 
@@ -163,7 +157,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8080
 ```
 
-`.env.example`을 `.env`로 복사해서 키를 채워 넣는다.
+`.env.example`을 `.env`로 복사해서 키를 채워 넣고 `http://127.0.0.1:8080/`을 연다.
 
 ## Docker 배포 (다른 서버로 이관)
 
@@ -195,21 +189,11 @@ docker run -d \
 
 | 항목 | 내용 | 위치 |
 |---|---|---|
-| **kapt API 엔드포인트 버전** | data.go.kr 공식 Swagger 콘솔은 로그인이 필요해 직접 열람하지 못했고, 공개 웹 검색으로 교차 확인한 결과 신뢰도가 둘로 갈린다. ① **기본정보**(`AptBasisInfoServiceV3/getAphusBassInfoV3`, 파라미터 `kaptCode`)는 서로 다른 두 출처가 동일하게 제시해 비교적 신뢰도가 높다. ② **단지목록**(`AptListService/getLegaldongAptList`)은 경로는 여러 출처가 일치했지만, 법정동코드를 넘기는 파라미터명이 출처마다 `loadCode`/`bjdCode`로 엇갈려 확정하지 못했다 — 그래서 `fetch_complex_list()`가 두 이름을 한 요청에 같이 보내는 방어 코드를 넣었다(정부 API는 대개 모르는 파라미터를 무시). 최종 확정은 data.go.kr 마이페이지 > 활용신청 상세보기(로그인 필요)에서 Swagger "Try it out"으로 실제 키로 한 번 호출해보는 게 가장 확실하다. 다르면 `.env`의 `KAPT_LIST_URL`/`KAPT_BASIS_URL`로 덮어쓸 것 | `app/clients/kapt.py` |
+| **kapt API 엔드포인트 버전** | data.go.kr 공식 Swagger 콘솔은 로그인이 필요해 직접 열람하지 못했고, 공개 웹 검색으로 교차 확인한 결과 신뢰도가 둘로 갈린다. ① **기본정보**(`AptBasisInfoServiceV3/getAphusBassInfoV3`, 파라미터 `kaptCode`)는 서로 다른 두 출처가 동일하게 제시해 비교적 신뢰도가 높다. ② **단지목록**(`AptListService/getLegaldongAptList`)은 경로는 여러 출처가 일치했지만, 법정동코드를 넘기는 파라미터명이 출처마다 `loadCode`/`bjdCode`로 엇갈려 확정하지 못했다 — 그래서 `fetch_complex_list()`가 두 이름을 한 요청에 같이 보내는 방어 코드를 넣었다. 최종 확정은 data.go.kr 마이페이지 > 활용신청 상세보기(로그인 필요)에서 Swagger "Try it out"으로 실제 키로 한 번 호출해보는 게 가장 확실하다. 다르면 `.env`의 `KAPT_LIST_URL`/`KAPT_BASIS_URL`로 덮어쓸 것 | `app/clients/kapt.py` |
 | **네이버 Reverse Geocoding 응답 스키마** | `results[].code.id`를 법정동코드로 파싱하도록 작성했지만 실제 응답으로 검증하지 못했다. 첫 실제 호출 결과를 로그로 확인할 것 | `app/clients/naver.py` |
 | **아파트명 매칭 정확도** | 실거래 API "아파트명"과 kapt "kaptName" 표기 차이를 정규화+부분열매칭으로 처리하는데, 같은 브랜드 계열 단지가 여러 개인 지역(예: "OO자이 1차/2차")에서는 오탐 가능성이 있다. 정밀도가 중요해지면 `rapidfuzz` 등으로 교체 검토 | `app/services/matching.py` |
-| **kapt 데이터의 좌표 유무** | 조사 시점엔 위경도 필드를 확인하지 못했다(주소만 있는 것으로 추정). 실제로 있다면 흐름 B의 "실거래에 의존한 반경 판정" 한계를 없앨 수 있으니 최우선으로 확인해볼 가치가 있다 | `app/clients/kapt.py`, `app/services/radius_lookup.py` |
-| **공급면적 / 용적률 / 건폐율** | 설계 검토 결론대로 이번 범위에서 제공하지 않는다(K-apt 두 API엔 필드 자체가 없음, 건축HUB 건축물대장 API는 별도 활용신청+지번 매칭 필요) | 응답의 `warnings`/`limitations`에 항상 명시됨 |
-| **의존성 버전 고정** | 개발 시점 `pip install`로 fastapi 0.141.1 / starlette 1.4.1 / jinja2 3.1.6 조합을 확인했고, 이 조합에서 `Jinja2Templates.TemplateResponse`는 `(request, name, context)` 순서를 요구한다(구버전 `(name, {"request":...})` 방식이 아님 — 실제로 이 버그를 잡아서 고쳤다). 의존성을 큰 폭으로 올릴 때는 `/settings` 화면이 렌더링되는지부터 확인할 것 | `app/routers/settings.py` |
-
-## 대시보드 쪽 연동 예시 (참고용, 이 저장소 밖의 코드)
-
-```python
-import requests
-
-resp = requests.get(f"{APT_SUMMARY_SERVICE_URL}/summary", params={"query": "은마아파트"})
-data = resp.json()
-```
-
-`APT_SUMMARY_SERVICE_URL`은 대시보드 쪽 `.env`에 등록해서 쓴다 (이 저장소가
-아니라 `OGD_Integrated View` 쪽 설정).
+| **kapt 데이터의 좌표 유무** | 조사 시점엔 위경도 필드를 확인하지 못했다(주소만 있는 것으로 추정). 실제로 있다면 "반경 내 단지가 실거래에 의존해야만 잡힌다"는 한계를 없앨 수 있으니 최우선으로 확인해볼 가치가 있다 | `app/clients/kapt.py`, `app/services/search.py` |
+| **공급면적 / 용적률 / 건폐율** | 설계 검토 결론대로 이번 범위에서 제공하지 않는다(K-apt 두 API엔 필드 자체가 없음, 건축HUB 건축물대장 API는 별도 활용신청+지번 매칭 필요) | 응답의 `warnings`에 항상 명시됨 |
+| **의존성 버전 고정** | 개발 시점 `pip install`로 fastapi 0.141.1 / starlette 1.4.1 / jinja2 3.1.6 조합을 확인했고, 이 조합에서 `Jinja2Templates.TemplateResponse`는 `(request, name, context)` 순서를 요구한다(구버전 `(name, {"request":...})` 방식이 아님 — 실제로 이 버그를 잡아서 고쳤다). 의존성을 큰 폭으로 올릴 때는 페이지가 렌더링되는지부터 확인할 것 | `app/routers/search.py`, `app/routers/settings.py` |
+| **경계 지역 반경 검색** | 반경이 인접 시군구까지 걸쳐도 지금은 중심좌표가 속한 시군구(`LAWD_CD`) 하나만 조회한다. 시군구 경계 근처를 클릭하면 실제로는 반경 안인데 다른 시군구라 빠지는 거래가 있을 수 있다 | `app/services/search.py:run_search` |
+| **네이버 지도 JS SDK는 도메인 화이트리스트가 별도로 필요** | 서버 쪽 지오코딩/역지오코딩은 도메인 제한이 없어 `NAVER_CLIENT_ID`를 그대로 재사용해도 잘 되지만, 브라우저에서 지도를 그리는 Web Dynamic Map은 NCP 콘솔의 **"Web 서비스 URL"에 요청 도메인이 등록되어 있어야** 한다. 안 되어 있으면 지도 자리에 `Authentication Failed`(에러코드 200) 메시지가 뜬다. 로컬 개발 시 `http://127.0.0.1:8080`/`http://localhost:8080`을, 배포 서버마다 그 서버의 실제 도메인/IP를 **NCP 콘솔 > AI·Application Service > Maps > 해당 Application > Web 서비스 URL**에 추가해야 한다 — 서버를 옮길 때마다 매번 잊기 쉬운 항목이라 명시해둔다 | `templates/index.html`(지도 로드), NCP 콘솔(코드 밖 설정) |

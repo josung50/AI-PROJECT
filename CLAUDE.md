@@ -4,18 +4,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-독립 FastAPI 서비스. 아파트명/도로명주소 또는 좌표+반경을 입력받아 국토교통부
-실거래가 + 공동주택(단지) 기본정보를 요약해서 JSON으로 반환한다. 챗봇/LLM
-tool-calling이나 MCP를 쓰지 않는다 — 순수 REST 호출 + 파이썬 집계.
+독립 웹 애플리케이션(FastAPI + Jinja2 + 바닐라 JS, REST API가 제품이 아니라
+검색 페이지가 제품). 브라우저에서 아파트명/도로명주소를 입력하거나 지도를
+클릭하고, 조회기간(YYYY-MM-DD~YYYY-MM-DD)+반경을 설정하면 국토교통부 실거래가
++ 공동주택(단지) 기본정보를 아파트별·전용면적별로 정리해서 보여준다. 챗봇/LLM
+tool-calling이나 MCP를 쓰지 않는다.
 
 **`README.md`가 설계/구현/알려진 리스크의 authoritative 문서다.** 코드를 바꾸면
 README의 해당 절(특히 "알려진 리스크 / 검증 필요 항목")도 같이 갱신할 것.
 
 ## 다른 저장소와의 관계
 
-`OGD_Integrated View`(별도 저장소, 실거래가/공동주택 대시보드)의 새 탭이 이
-서비스를 HTTP로 호출해서 쓴다. **코드 공유는 전혀 없다** — 이 저장소만 보고
-작업할 것. 반대로 이 저장소가 그쪽 코드를 참조하는 일도 없어야 한다.
+`OGD_Integrated View`(별도 저장소, 실거래가/공동주택 대시보드)와는 **코드 공유가
+전혀 없다** — 이 저장소만 보고 작업할 것. 처음엔 그 대시보드가 호출하는 헤드리스
+REST 서비스로 설계했다가, 사용자가 "독립 REST 서비스가 아니라 웹 애플리케이션"을
+원한다고 명시적으로 정정해서 지금 구조(브라우저에서 직접 여는 검색 페이지)로
+다시 만들었다 — 이 배경을 모르고 REST-only로 되돌리지 말 것.
 
 ## Commands
 
@@ -37,20 +41,29 @@ docker compose up --build
 ## Architecture
 
 ```
-routers/  (FastAPI 엔드포인트, 업스트림 에러를 502로 변환)
-  └─ services/  (오케스트레이션: 주소해석→지오코딩→실거래조회→단지매칭)
+GET /            검색 페이지 (templates/index.html - 네이버 지도 + 폼 + 결과표)
+POST /api/search 검색 실행 (routers/search.py, 업스트림 에러를 502로 변환)
+  └─ services/search.py:run_search()  (오케스트레이션, 유일한 검색 진입점)
        └─ clients/  (카카오/네이버/MOLIT/kapt 각각의 httpx 래퍼)
 ```
 
+- 검색 조건이 아파트명이든 도로명주소든 지도 클릭 좌표든 **전부 `run_search()`
+  하나로 합쳐진다** — "중심좌표를 구하고 그 반경 안 실거래를 찾는다"는 동일한
+  로직을 탄다. 흐름을 두 갈래로 나누고 싶은 유혹이 들어도(예: "이름 검색은 반경
+  없이 그 단지만") 사용자가 명시적으로 반경을 셋 다 동일 적용하길 원했다는 걸
+  기억할 것.
 - `app/config.py:get_setting()`이 모든 API 키 조회의 단일 창구다. `data/settings.json`
   (런타임, `/settings` 화면에서 갱신) → 환경변수 순으로 폴백한다. 클라이언트
   모듈에서 `os.environ`을 직접 읽지 말고 항상 이 함수를 거칠 것.
 - `services/matching.py:normalize_apt_name()`이 실거래 API "아파트명"과 kapt
-  "kaptName" 사이의 표기 차이(공백, "아파트" 접미사)를 흡수하는 유일한 지점이다.
+  "kaptName" 사이의 표기 차이(공백, "아파트" 접미사)를 흡수하는 유일한 지점이고,
+  `run_search()`의 그룹핑 키로도 그대로 쓰인다.
 - 실거래·kapt 데이터 모두 좌표가 없다는 게 이 프로젝트 전체에서 가장 중요한
-  제약이다 — 좌표가 필요한 곳(흐름 B의 반경 판정)은 전부 "실거래 도로명을
-  지오코딩"하는 우회로에 의존한다. README의 아키텍처 절과
-  `app/services/radius_lookup.py`의 모듈 docstring 참고.
+  제약이다 — 반경 판정은 전부 "실거래 도로명을 지오코딩"하는 우회로에 의존한다.
+  README의 검색 흐름 절과 `app/services/search.py`의 모듈 docstring 참고.
+- `NAVER_CLIENT_ID`는 서버 인증 헤더로도 쓰이고 검색 페이지의 지도 JS SDK
+  스크립트 태그에 그대로 노출도 된다(의도된 동작, README 참고) —
+  `NAVER_CLIENT_SECRET`은 절대 템플릿 컨텍스트에 넣지 말 것.
 
 ## 알려진 함정 (요약 — 전체는 README 참고)
 

@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>apt-summary-service</title>
+{% if naver_client_id %}
+<!-- ncpKeyId(신형 NCP 콘솔 파라미터)를 쓴다. 예전 파라미터명 ncpClientId로 쓰면
+     같은 Application에서도 "Authentication Failed"가 나는 걸 실제로 겪고 고쳤다
+     - README "알려진 리스크" 참고. -->
+<script src="https://oapi.map.naver.com/openapi/v3/maps.js?ncpKeyId={{ naver_client_id }}"></script>
+{% endif %}
+<style>
+  :root { color-scheme: light; }
+  body {
+    font-family: -apple-system, "Malgun Gothic", sans-serif;
+    max-width: 960px;
+    margin: 32px auto;
+    padding: 0 16px;
+    color: #1a1a1a;
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 4px; }
+  p.desc { color: #555; font-size: 0.9rem; margin-top: 0; }
+
+  fieldset { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 20px; }
+  legend { font-weight: 600; padding: 0 6px; }
+
+  .field-row { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; }
+  .field-row > div { flex: 1; min-width: 160px; }
+  label { display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 4px; }
+  input[type=text], input[type=date], input[type=number] {
+    width: 100%; padding: 8px; box-sizing: border-box; font-size: 0.95rem;
+  }
+
+  #map { width: 100%; height: 360px; border-radius: 6px; margin-top: 10px; border: 1px solid #ccc; }
+  #coordLabel { font-size: 0.85rem; color: #555; margin-top: 6px; }
+  #clearCoordBtn { font-size: 0.8rem; margin-left: 8px; }
+
+  button[type=submit] {
+    margin-top: 16px; padding: 10px 24px; font-size: 1rem; cursor: pointer;
+    background: #1a73e8; color: white; border: none; border-radius: 6px;
+  }
+  button[type=submit]:disabled { background: #999; cursor: default; }
+
+  #status { margin-top: 16px; font-size: 0.9rem; }
+  .warning-list { background: #fff8e1; border: 1px solid #ffe082; border-radius: 6px; padding: 10px 14px; margin-top: 12px; font-size: 0.85rem; }
+  .warning-list ul { margin: 4px 0 0; padding-left: 18px; }
+
+  .group-card { border: 1px solid #ddd; border-radius: 8px; margin-top: 16px; overflow: hidden; }
+  .group-header { background: #f5f7fa; padding: 10px 14px; }
+  .group-header .name { font-weight: 700; font-size: 1.05rem; }
+  .group-header .meta { font-size: 0.82rem; color: #555; margin-top: 2px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+  th, td { padding: 6px 12px; text-align: right; border-top: 1px solid #eee; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #555; font-weight: 600; background: #fafafa; }
+</style>
+</head>
+<body>
+  <h1>실거래가 + 공동주택 정보 검색</h1>
+  <p class="desc">아파트명/도로명주소를 입력하거나 지도를 클릭해서 중심을 정하고, 기간과 반경을 설정해서 조회합니다.
+  결과는 아파트(단지)별로 묶여서 전용면적 순으로 정리됩니다.</p>
+
+  <form id="searchForm">
+    <fieldset>
+      <legend>검색 대상</legend>
+      <label for="queryInput">아파트명 또는 도로명주소</label>
+      <input type="text" id="queryInput" placeholder="예: 은마아파트, 서울 강남구 개포로 000" autocomplete="off" />
+
+      {% if naver_client_id %}
+      <div id="map"></div>
+      <div id="coordLabel">지도를 클릭하면 그 좌표를 중심으로 검색합니다 (선택 안 됨)
+        <button type="button" id="clearCoordBtn" style="display:none">좌표 선택 지우기</button>
+      </div>
+      {% else %}
+      <div class="warning-list">NAVER_CLIENT_ID가 설정되지 않아 지도를 표시할 수 없습니다.
+        /settings에서 등록하면 지도 클릭 검색이 활성화됩니다. 지금은 아파트명/도로명주소 검색만 가능합니다.</div>
+      {% endif %}
+    </fieldset>
+
+    <fieldset>
+      <legend>조회 조건</legend>
+      <div class="field-row">
+        <div>
+          <label for="startDate">조회 시작일</label>
+          <input type="date" id="startDate" required />
+        </div>
+        <div>
+          <label for="endDate">조회 종료일</label>
+          <input type="date" id="endDate" required />
+        </div>
+        <div>
+          <label for="radiusKm">반경 (km)</label>
+          <input type="number" id="radiusKm" step="0.1" min="0.1" value="{{ default_radius_km }}" required />
+        </div>
+      </div>
+    </fieldset>
+
+    <button type="submit" id="submitBtn">조회</button>
+  </form>
+
+  <div id="status"></div>
+  <div id="results"></div>
+
+<script>
+(function () {
+  const NAVER_CLIENT_ID = {{ naver_client_id | tojson }};
+  let selectedLat = null;
+  let selectedLon = null;
+  let map = null;
+  let marker = null;
+
+  const queryInput = document.getElementById("queryInput");
+  const coordLabel = document.getElementById("coordLabel");
+  const clearCoordBtn = document.getElementById("clearCoordBtn");
+
+  function setSelectedCoord(lat, lon) {
+    selectedLat = lat;
+    selectedLon = lon;
+    queryInput.value = "";
+    if (coordLabel) {
+      coordLabel.firstChild.textContent = `선택한 좌표: ${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+    }
+    if (clearCoordBtn) clearCoordBtn.style.display = "inline";
+  }
+
+  function clearSelectedCoord() {
+    selectedLat = null;
+    selectedLon = null;
+    if (marker) marker.setMap(null);
+    if (coordLabel) coordLabel.firstChild.textContent = "지도를 클릭하면 그 좌표를 중심으로 검색합니다 (선택 안 됨)";
+    if (clearCoordBtn) clearCoordBtn.style.display = "none";
+  }
+
+  if (clearCoordBtn) {
+    clearCoordBtn.addEventListener("click", clearSelectedCoord);
+  }
+  queryInput.addEventListener("input", () => {
+    if (selectedLat !== null) clearSelectedCoord();
+  });
+
+  if (NAVER_CLIENT_ID && window.naver && window.naver.maps) {
+    map = new naver.maps.Map("map", {
+      center: new naver.maps.LatLng(37.5665, 126.9780),
+      zoom: 12,
+    });
+    naver.maps.Event.addListener(map, "click", function (e) {
+      const lat = e.coord.y;
+      const lon = e.coord.x;
+      if (marker) marker.setMap(null);
+      marker = new naver.maps.Marker({ position: e.coord, map: map });
+      setSelectedCoord(lat, lon);
+    });
+  }
+
+  // 기본 조회기간: 최근 1년
+  const today = new Date();
+  const oneYearAgo = new Date(today);
+  oneYearAgo.setFullYear(today.getFullYear() - 1);
+  document.getElementById("endDate").value = today.toISOString().slice(0, 10);
+  document.getElementById("startDate").value = oneYearAgo.toISOString().slice(0, 10);
+
+  function formatPrice(v) {
+    return v.toLocaleString("ko-KR") + "만원";
+  }
+  function formatDistance(km) {
+    return km < 1 ? Math.round(km * 1000) + "m" : km.toFixed(2) + "km";
+  }
+
+  function renderGroup(group) {
+    const card = document.createElement("div");
+    card.className = "group-card";
+
+    const header = document.createElement("div");
+    header.className = "group-header";
+    const metaParts = [];
+    if (group.household_count) metaParts.push(`세대수 ${group.household_count.toLocaleString("ko-KR")}`);
+    if (group.builder) metaParts.push(`시공사 ${group.builder}`);
+    if (group.completion_date) metaParts.push(`준공일자 ${group.completion_date}`);
+    if (group.parking && group.parking.total !== null && group.parking.total !== undefined) {
+      const perHh = group.parking.per_household;
+      metaParts.push(`주차대수 ${group.parking.total}대` + (perHh ? ` (세대당 ${perHh})` : ""));
+    }
+    header.innerHTML = `<div class="name">${group.kapt_name}</div>` +
+      (metaParts.length ? `<div class="meta">${metaParts.join(" · ")}</div>` : `<div class="meta">공동주택 기본정보 매칭 안 됨</div>`);
+    card.appendChild(header);
+
+    const table = document.createElement("table");
+    table.innerHTML = `<thead><tr>
+      <th>전용면적</th><th>거래일자</th><th>거래금액</th><th>층</th><th>중심에서 거리</th>
+    </tr></thead>`;
+    const tbody = document.createElement("tbody");
+    for (const row of group.rows) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td>${row.area_m2.toFixed(2)}㎡</td>
+        <td>${row.deal_date}</td>
+        <td>${formatPrice(row.price_10k_won)}</td>
+        <td>${row.floor ?? "-"}</td>
+        <td>${formatDistance(row.distance_km)}</td>`;
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    card.appendChild(table);
+    return card;
+  }
+
+  function renderResults(data) {
+    const resultsEl = document.getElementById("results");
+    resultsEl.innerHTML = "";
+
+    if (data.warnings && data.warnings.length) {
+      const box = document.createElement("div");
+      box.className = "warning-list";
+      box.innerHTML = "<strong>안내</strong><ul>" +
+        data.warnings.map(w => `<li>${w}</li>`).join("") + "</ul>";
+      resultsEl.appendChild(box);
+    }
+
+    if (!data.groups || data.groups.length === 0) return;
+
+    for (const group of data.groups) {
+      resultsEl.appendChild(renderGroup(group));
+    }
+  }
+
+  document.getElementById("searchForm").addEventListener("submit", async function (e) {
+    e.preventDefault();
+    const statusEl = document.getElementById("status");
+    const submitBtn = document.getElementById("submitBtn");
+    const resultsEl = document.getElementById("results");
+
+    const payload = {
+      start_date: document.getElementById("startDate").value,
+      end_date: document.getElementById("endDate").value,
+      radius_km: parseFloat(document.getElementById("radiusKm").value),
+    };
+    if (selectedLat !== null) {
+      payload.lat = selectedLat;
+      payload.lon = selectedLon;
+    } else {
+      payload.query = queryInput.value.trim();
+    }
+    if (!payload.query && payload.lat === undefined) {
+      statusEl.textContent = "아파트명/도로명주소를 입력하거나 지도를 클릭해서 좌표를 선택하세요.";
+      return;
+    }
+
+    submitBtn.disabled = true;
+    statusEl.textContent = "조회 중...";
+    resultsEl.innerHTML = "";
+
+    try {
+      const res = await fetch("/api/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = "오류: " + (data.detail || res.status);
+        return;
+      }
+      const groupCount = data.groups ? data.groups.length : 0;
+      statusEl.textContent = `단지 ${groupCount}곳의 결과를 찾았습니다.`;
+      renderResults(data);
+    } catch (err) {
+      statusEl.textContent = "요청 중 오류가 발생했습니다: " + err;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>
