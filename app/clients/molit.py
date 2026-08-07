@@ -17,6 +17,16 @@ raw HTML에 박힌 Swagger 스펙으로 서비스명을 확인하고 실제 키�
 건물명이 aptNm이 아니라 offiNm이고, 결정적으로 도로명 관련 필드가 아예 없다(jibun만
 있음) - 그래서 지오코딩용 주소 문자열을 "시군구 + 법정동 + 지번"으로 따로 만들어야 한다."""
 
+MOLIT_SH_TRADE_URL = "https://apis.data.go.kr/1613000/RTMSDataSvcSHTrade/getRTMSDataSvcSHTrade"
+"""국토교통부 단독/다가구 매매 실거래가 XML API. 데이터셋(15126465) 상세페이지로 같은
+방법(raw HTML의 Swagger 스펙)으로 검증했다. 이 데이터는 구조가 근본적으로 다르다:
+- 지번(jibun)이 "6**"처럼 개인정보 보호 목적으로 마스킹되어 있어 정밀 지오코딩이
+  안 된다 - 그래서 반경 기반 필터링을 포기하고 "검색 중심과 같은 법정동"인 거래만
+  법정동 단위로 포함한다(search.py 참고).
+- 단지/건물명 필드가 아예 없다(단독주택이니 당연함) - houseType("단독"/"다가구")을
+  대신 property_type으로 쓴다.
+- 전용면적(excluUseAr) 대신 연면적(totalFloorAr)만 있고, 층(floor) 필드가 없다."""
+
 _SUCCESS_CODES = {"00", "000"}
 
 
@@ -89,6 +99,24 @@ def _parse_offi_item(item: ET.Element) -> dict:
     }
 
 
+def _parse_sh_item(item: ET.Element) -> dict:
+    fields = {child.tag: (child.text or "").strip() for child in item}
+    price_raw = fields.get("dealAmount", "").replace(",", "")
+    price = int(price_raw) if price_raw.isdigit() else 0
+    area = float(fields["totalFloorAr"]) if fields.get("totalFloorAr") else 0.0
+
+    return {
+        "apt_name": "",
+        "price_10k_won": price,
+        "area_m2": area,
+        "floor": None,
+        "deal_date": _parse_deal_date(fields),
+        "legal_dong": fields.get("umdNm", ""),
+        "road_address": "",
+        "property_type": fields.get("houseType", "") or "단독/다가구",
+    }
+
+
 async def _fetch_items(
     url: str, lawd_cd: str, deal_ymd: str, client: httpx.AsyncClient, parse_item: Callable[[ET.Element], dict]
 ) -> list[dict]:
@@ -125,3 +153,10 @@ async def fetch_monthly_trades(lawd_cd: str, deal_ymd: str, client: httpx.AsyncC
 async def fetch_monthly_officetel_trades(lawd_cd: str, deal_ymd: str, client: httpx.AsyncClient) -> list[dict]:
     """지정한 법정동코드+계약년월의 오피스텔 매매 실거래 전체를 가져온다."""
     return await _fetch_items(MOLIT_OFFI_TRADE_URL, lawd_cd, deal_ymd, client, _parse_offi_item)
+
+
+async def fetch_monthly_sh_trades(lawd_cd: str, deal_ymd: str, client: httpx.AsyncClient) -> list[dict]:
+    """지정한 법정동코드(5자리 시군구코드)+계약년월의 단독/다가구 매매 실거래 전체를
+    가져온다. 시군구 전체이므로 특정 법정동(동)만 원하면 호출부가 `legal_dong`
+    필드로 걸러야 한다."""
+    return await _fetch_items(MOLIT_SH_TRADE_URL, lawd_cd, deal_ymd, client, _parse_sh_item)

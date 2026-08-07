@@ -35,6 +35,7 @@ async def run_search(
     end_date: str,
     radius_km: float,
     include_officetel: bool = False,
+    include_house: bool = False,
 ) -> dict:
     """검색 조건 3종(아파트명/도로명/좌표) 중 무엇으로 들어왔든 결국 "중심좌표 + 기간 +
     반경" 하나의 조건으로 합쳐서 처리한다 - 세 검색방식이 결과적으로 동일한 로직을
@@ -93,6 +94,12 @@ async def run_search(
         groups = await _group_with_kapt_info(nearby, legal["bjd_code"], dong_prefix, client, warnings)
         await _attach_building_ledger_info(groups, client, warnings)
         warnings.append(_SUPPLY_AREA_WARNING)
+
+        if include_house:
+            house_groups = await _fetch_house_groups(
+                lawd_cd, deal_ymd_list, start_iso, end_iso, legal.get("legal_dong_name", ""), lat, lon, client, warnings
+            )
+            groups = groups + house_groups
 
         return {
             "center": center,
@@ -337,6 +344,96 @@ async def _attach_building_ledger_info(groups: list[dict], client: httpx.AsyncCl
             group["coverage_ratio"] = ledger["coverage_ratio"]
             group["floor_area_ratio"] = ledger["floor_area_ratio"]
             group["site_area_m2"] = ledger["site_area_m2"]
+
+
+async def _fetch_house_groups(
+    lawd_cd: str,
+    deal_ymd_list: list[str],
+    start_iso: str,
+    end_iso: str,
+    legal_dong_name: str,
+    lat: float,
+    lon: float,
+    client: httpx.AsyncClient,
+    warnings: list[str],
+) -> list[dict]:
+    """단독/다가구 매매 실거래를 검색 중심과 같은 법정동 단위로만 포함한다.
+
+    이 API는 지번을 "6**"처럼 마스킹해서 줘서(개인정보 보호) 건물 단위 정밀
+    지오코딩이 불가능하다 - 그래서 아파트/오피스텔과 같은 반경 필터링을 포기하고,
+    검색 중심이 속한 법정동과 정확히 같은 동(umdNm 완전일치, 부분열 아님)의 거래만
+    포함한다. 반경을 벗어난 오차나 반대로 같은 동 안인데 반경 밖으로 빠지는 경우가
+    있을 수 있다는 뜻 - 사용자가 이 트레이드오프를 확인하고 선택했다.
+
+    건물명 필드 자체가 없어 kaptCode 매칭도, 건축HUB PNU 조회(정확한 지번 필요)도
+    할 수 없다 - houseType(단독/다가구)별로 "법정동 전체" 그룹 하나씩만 만든다.
+    """
+    target_dong = legal_dong_name.split()[-1] if legal_dong_name else ""
+    if not target_dong:
+        warnings.append("법정동명을 확인하지 못해 단독/다가구 거래를 조회하지 못했습니다")
+        return []
+
+    monthly_results = await asyncio.gather(
+        *(molit.fetch_monthly_sh_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list),
+        return_exceptions=True,
+    )
+    all_trades: list[dict] = []
+    for result in monthly_results:
+        if isinstance(result, list):
+            all_trades.extend(result)
+        elif isinstance(result, Exception):
+            warnings.append(f"단독/다가구 실거래 월별 조회 중 일부 실패: {result}")
+
+    matched = [
+        t
+        for t in all_trades
+        if t["legal_dong"] == target_dong and t["deal_date"] and start_iso <= t["deal_date"] <= end_iso
+    ]
+    if not matched:
+        return []
+
+    # 정밀 위치는 없으니 법정동 대표좌표(legal_dong_name 자체를 지오코딩) 하나로
+    # 근사 거리만 낸다 - 실패해도 단독/다가구 결과 자체는 보여준다(거리만 비운다).
+    dong_distance: float | None = None
+    try:
+        dong_coords = await naver.geocode(legal_dong_name, client)
+        if dong_coords:
+            dong_distance = round(_haversine_km(lat, lon, dong_coords[0], dong_coords[1]), 3)
+    except _UPSTREAM_ERRORS:
+        pass
+
+    groups: dict[str, dict] = {}
+    for trade in matched:
+        house_type = trade["property_type"]
+        group = groups.setdefault(
+            house_type,
+            {
+                "kapt_name": f"{legal_dong_name} {house_type} 실거래 (법정동 전체 — 지번 마스킹으로 개별 위치 특정 불가)",
+                "property_type": house_type,
+                "household_count": None,
+                "builder": None,
+                "completion_date": None,
+                "parking": None,
+                "coverage_ratio": None,
+                "floor_area_ratio": None,
+                "site_area_m2": None,
+                "rows": [],
+            },
+        )
+        group["rows"].append(
+            {
+                "area_m2": trade["area_m2"],
+                "deal_date": trade["deal_date"],
+                "price_10k_won": trade["price_10k_won"],
+                "floor": None,
+                "distance_km": dong_distance,
+            }
+        )
+
+    result = list(groups.values())
+    for group in result:
+        group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
+    return result
 
 
 def _empty_result(center: dict | None, start_date: str, end_date: str, radius_km: float, warnings: list[str]) -> dict:

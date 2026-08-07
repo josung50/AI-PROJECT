@@ -13,7 +13,9 @@ class TransactionRow(BaseModel):
     deal_date: str
     price_10k_won: int
     floor: int | None = None
-    distance_km: float
+    # 단독/다가구는 지번이 마스킹되어 있어 정밀 거리 계산이 안 되고, 법정동 중심
+    # 기준 근사값(또는 그마저 실패하면 None)만 넣는다 - 아파트/오피스텔은 항상 값이 있다.
+    distance_km: float | None = None
 
 
 class ApartmentGroup(BaseModel):
@@ -48,6 +50,7 @@ class SearchRequest(BaseModel):
     end_date: str
     radius_km: float
     include_officetel: bool = False
+    include_house: bool = False
 
 
 class SearchResponse(BaseModel):

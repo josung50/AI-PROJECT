@@ -37,6 +37,7 @@
   }
   .type-badge.apt { background: #e3f0ff; color: #1a5fb4; }
   .type-badge.offi { background: #fdf0e6; color: #b45a1a; }
+  .type-badge.house { background: #eaf5e6; color: #2f7d1f; }
   input[type=text], input[type=date], input[type=number] {
     width: 100%; padding: 8px; box-sizing: border-box; font-size: 0.95rem;
   }
@@ -124,6 +125,12 @@
           <label for="includeOffitel"><input type="checkbox" id="includeOffitel" /> 오피스텔 포함</label>
           <div class="hint">오피스텔은 kapt(공동주택관리정보)에 등록되지 않아 세대수/시공사/주차대수는 안 나오고
           거래 내역과 건폐율/용적률만 나옵니다. 아파트와 함께 조회하면 API 호출이 늘어 조회가 느려집니다.</div>
+        </div>
+        <div class="checkbox-field">
+          <label for="includeHouse"><input type="checkbox" id="includeHouse" /> 단독/다가구 포함</label>
+          <div class="hint">단독/다가구는 지번이 마스킹되어 제공되어 정확한 위치를 알 수 없습니다.
+          그래서 반경이 아니라 <strong>검색 중심과 같은 법정동(동) 전체</strong>의 거래를 한 그룹으로 묶어서 보여주며,
+          건물명·세대수·건폐율/용적률·거리는 제공되지 않습니다.</div>
         </div>
       </div>
     </fieldset>
@@ -228,6 +235,7 @@
     return v.toLocaleString("ko-KR") + "만원";
   }
   function formatDistance(km) {
+    if (km === null || km === undefined) return "-";
     return km < 1 ? Math.round(km * 1000) + "m" : km.toFixed(2) + "km";
   }
 
@@ -255,10 +263,15 @@
       metaParts.push(`용적률 ${group.floor_area_ratio}%`);
     }
     const isOffi = group.property_type === "오피스텔";
-    const badgeHtml = `<span class="type-badge ${isOffi ? "offi" : "apt"}">${group.property_type}</span>`;
+    const isHouse = group.property_type === "단독" || group.property_type === "다가구";
+    const badgeClass = isHouse ? "house" : isOffi ? "offi" : "apt";
+    const badgeHtml = `<span class="type-badge ${badgeClass}">${group.property_type}</span>`;
+    let fallbackMeta = "공동주택 기본정보 매칭 안 됨";
+    if (isOffi) fallbackMeta = "오피스텔은 공동주택정보(kapt) 대상이 아님";
+    if (isHouse) fallbackMeta = "지번 마스킹으로 건물 단위 정보(세대수/건폐율/용적률/거리) 제공 불가";
     const metaHtml = metaParts.length
       ? `<div class="meta">${metaParts.join(" · ")}</div>`
-      : `<div class="meta">${isOffi ? "오피스텔은 공동주택정보(kapt) 대상이 아님" : "공동주택 기본정보 매칭 안 됨"}</div>`;
+      : `<div class="meta">${fallbackMeta}</div>`;
     header.innerHTML = `<div class="text">
         <div class="name">${badgeHtml}${group.kapt_name}</div>
         ${metaHtml}
@@ -266,9 +279,10 @@
       <div class="count-badge">${group.rows.length}건</div>`;
     card.appendChild(header);
 
+    const areaLabel = isHouse ? "연면적" : "전용면적";
     const table = document.createElement("table");
     table.innerHTML = `<thead><tr>
-      <th>전용면적</th><th>거래일자</th><th>거래금액</th><th>층</th><th>중심에서 거리</th>
+      <th>${areaLabel}</th><th>거래일자</th><th>거래금액</th><th>층</th><th>중심에서 거리</th>
     </tr></thead>`;
     const tbody = document.createElement("tbody");
     for (const row of group.rows) {
@@ -334,6 +348,7 @@
       end_date: document.getElementById("endDate").value,
       radius_km: parseFloat(document.getElementById("radiusKm").value),
       include_officetel: document.getElementById("includeOffitel").checked,
+      include_house: document.getElementById("includeHouse").checked,
     };
     if (selectedLat !== null) {
       payload.lat = selectedLat;
