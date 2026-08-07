@@ -75,6 +75,7 @@ async def run_search(
         # 조립할 때 시군구를 붙여 동명이인 지역과 헷갈리지 않게 한다.
         legal_dong_tokens = legal_dong_name.split()
         sigungu_prefix = " ".join(legal_dong_tokens[:-1]) if len(legal_dong_tokens) > 1 else None
+        own_dong_name = legal_dong_tokens[-1] if legal_dong_tokens else None
 
         start = date.fromisoformat(start_date)
         end = date.fromisoformat(end_date)
@@ -102,15 +103,28 @@ async def run_search(
         start_iso, end_iso = start.isoformat(), end.isoformat()
         in_range = [t for t in all_trades if t["deal_date"] and start_iso <= t["deal_date"] <= end_iso]
 
+        # 매매 실거래(위 fetchers 첫 줄)는 체크박스와 무관하게 항상 가져오므로,
+        # 여기 등장하는 법정동 이름들은 "전월세 미포함" 조회에서도 항상 얻을 수
+        # 있다 - 이 좌표를 도로명주소 정렬 우선순위(`_filter_by_radius`)와 인접
+        # 법정동의 kapt 후보 확장(`_nearby_dong_bjd_codes`) 둘 다에 재사용한다.
+        all_legal_dongs = {t.get("legal_dong") for t in in_range if t.get("legal_dong")}
+        dong_coords = await _geocode_legal_dongs(all_legal_dongs, sigungu_prefix, client)
+        dong_distance_km = {dong: _haversine_km(lat, lon, c[0], c[1]) for dong, c in dong_coords.items()}
+
         nearby = await _filter_by_radius(
-            in_range, lat, lon, radius_km, client, target_road_address, sigungu_prefix
+            in_range, lat, lon, radius_km, client, target_road_address, dong_distance_km
         )
         if not nearby:
             warnings.append("조건에 맞는 실거래가 없습니다")
 
+        extra_bjd_codes = await _nearby_dong_bjd_codes(
+            dong_coords, lat, lon, radius_km, own_dong_name, client
+        )
+        bjd_codes = [(legal["bjd_code"], 0.0), *extra_bjd_codes]
+
         dong_prefix = dong_prefix_from_legal_name(legal.get("legal_dong_name", ""))
         groups, complex_list, used_kapt_codes = await _group_with_kapt_info(
-            nearby, legal["bjd_code"], dong_prefix, client, warnings
+            nearby, bjd_codes, dong_prefix, client, warnings
         )
         groups += await _find_kapt_only_groups(complex_list, used_kapt_codes, lat, lon, radius_km, client, warnings)
         await _attach_building_ledger_info(groups, client, warnings)
@@ -179,35 +193,102 @@ def _road_priority(
     return (2, dong_distance_km if dong_distance_km is not None else float("inf"))
 
 
-async def _dong_centroid_distances(
+async def _geocode_legal_dongs(
     dong_names: set[str],
     sigungu_prefix: str | None,
-    lat: float,
-    lon: float,
     client: httpx.AsyncClient,
-) -> dict[str, float]:
-    """법정동 이름별로 "시군구+법정동" 하나만 지오코딩해서 중심좌표-검색중심 거리를
-    구한다 - 도로명주소 개수보다 법정동 개수가 훨씬 적어서(오산시 실측: 도로명주소
-    145개 vs 법정동 10여개) `_road_priority`의 정렬 우선순위로 쓰기에 훨씬 싸다.
+) -> dict[str, tuple[float, float]]:
+    """법정동 이름별로 "시군구+법정동" 하나만 지오코딩해서 중심좌표를 구한다 -
+    도로명주소 개수보다 법정동 개수가 훨씬 적어서(오산시 실측: 도로명주소 145개
+    vs 법정동 20개) 도로명주소 하나하나를 지오코딩하는 것보다 훨씬 싸다. 이
+    좌표는 두 곳에서 재사용된다: ① `_road_priority`의 정렬 우선순위(법정동
+    중심좌표-검색중심 거리), ② `_nearby_dong_bjd_codes`가 반경 안 인접 법정동의
+    법정동코드를 역으로 찾을 때.
+
     `sigungu_prefix`가 없으면(이론상 legal_dong_name이 비정상일 때만) 동 이름만으로
-    지오코딩을 시도한다 - 동명이인 지역이 있으면 부정확할 수 있지만 정렬용
-    근사치일 뿐이라 감수한다. 지오코딩에 실패한 법정동은 결과 dict에서 빠지고,
-    호출부는 이걸 "거리 모름"(가장 낮은 우선순위)으로 처리한다.
+    지오코딩을 시도한다 - 동명이인 지역이 있으면 부정확할 수 있지만 정렬/후보
+    확장용 근사치일 뿐이라 감수한다. 지오코딩에 실패한 법정동은 결과 dict에서
+    빠진다.
     """
     if not dong_names:
         return {}
     semaphore = asyncio.Semaphore(10)
 
-    async def _locate(dong: str) -> tuple[str, float | None]:
+    async def _locate(dong: str) -> tuple[str, tuple[float, float] | None]:
         async with semaphore:
             query = f"{sigungu_prefix} {dong}".strip() if sigungu_prefix else dong
             coords = await naver.geocode(query, client)
-            if not coords:
-                return dong, None
-            return dong, _haversine_km(lat, lon, coords[0], coords[1])
+            return dong, coords
 
     pairs = await asyncio.gather(*(_locate(dong) for dong in dong_names))
-    return {dong: distance for dong, distance in pairs if distance is not None}
+    return {dong: coords for dong, coords in pairs if coords}
+
+
+# kapt(data.go.kr) API는 도로명주소 지오코딩(네이버)과는 별도로 자체 요청
+# 상한(429)이 있다는 게 이 기능을 넣으면서 실제로 드러났다 - 인접 법정동을
+# 몇 개나 추가로 훑을지, 그리고 그 법정동들에서 나온 kapt 후보를 몇 개나 더
+# 조회할지를 낮게 잡아야 한다.
+_MAX_NEARBY_DONGS = 6
+# `_find_kapt_only_groups`/`_match_remaining_by_address`가 kapt 후보 하나당
+# `fetch_address`를 하나씩 쓴다 - 인접 법정동까지 합친 뒤로는 이 후보 수가
+# 도로명주소 지오코딩용 `MAX_GEOCODE_CALLS`보다 훨씬 커질 수 있어서 별도로
+# 낮게 잡는다(같은 상한을 재사용했다가 kapt API 429를 실제로 겪었다).
+_MAX_KAPT_CANDIDATE_LOOKUPS = 30
+
+
+async def _nearby_dong_bjd_codes(
+    dong_coords: dict[str, tuple[float, float]],
+    lat: float,
+    lon: float,
+    radius_km: float,
+    exclude_dong: str | None,
+    client: httpx.AsyncClient,
+) -> list[tuple[str, float]]:
+    """검색 중심의 법정동 하나만으로는 못 잡는, 반경 안의 인접 법정동들의
+    법정동코드(+그 법정동 중심좌표까지의 거리)를 구한다.
+
+    kapt 단지목록 API(`fetch_complex_list`)는 법정동코드 단위로만 조회할 수 있어서,
+    "실거래 0건이어도 kapt+반경 안이면 포함"(`_find_kapt_only_groups`)이 검색
+    중심의 법정동 하나만 보면 다른 법정동에 등록된 단지는 반경 안이어도 애초에
+    후보에도 못 오른다 - 실제 사례: "오산 SKVIEW 1차"를 전월세 미포함으로
+    조회하면 매매가 0건(전매제한)인 "오산칸타빌더퍼스트"(누읍동, 검색 중심인
+    가수동과는 다른 법정동)가 반경 1km 안인데도 통째로 안 보였다. 매매 실거래는
+    체크박스와 무관하게 항상 가져오므로, 거기 등장하는 법정동 중심좌표
+    (`_geocode_legal_dongs`)가 검색 반경 + 여유 마진 안이면 그 법정동의
+    법정동코드도 같이 조회 대상에 넣는다.
+
+    `_road_priority`처럼 "배제가 아니라 후보 확장"으로만 쓴다 - 여기서 넉넉히
+    후보를 넓혀도, 실제 반경 판정은 각 단지 주소를 지오코딩하는
+    `_find_kapt_only_groups`가 다시 하므로 마진이 넓다고 엉뚱한 단지가
+    결과에 섞이지는 않는다. 다만 법정동코드를 알아내려면 그 중심좌표를 다시
+    역지오코딩해야 하고, 뒤에서 그 법정동마다 kapt 단지목록을 또 조회해야
+    하므로(호출부가 kapt 요청 상한을 겪었다), 대도시에서 무한정 늘어나지 않도록
+    가까운 순 `_MAX_NEARBY_DONGS`개까지만 처리한다. 거리를 같이 반환하는 이유는
+    `_find_kapt_only_groups`가 이 법정동에서 나온 kapt 후보들을 "가까운 법정동
+    것부터" 정렬해서, 상한(`_MAX_KAPT_CANDIDATE_LOOKUPS`)에 걸려도 먼 법정동
+    후보가 가까운 후보의 조회 기회를 뺏지 않게 하기 위해서다.
+    """
+    margin_km = radius_km + 2.0
+    candidates = []
+    for dong, coords in dong_coords.items():
+        if dong == exclude_dong:
+            continue
+        distance_km = _haversine_km(lat, lon, coords[0], coords[1])
+        if distance_km <= margin_km:
+            candidates.append((distance_km, coords))
+    candidates.sort(key=lambda c: c[0])
+    candidates = candidates[:_MAX_NEARBY_DONGS]
+
+    semaphore = asyncio.Semaphore(10)
+
+    async def _lookup(distance_km: float, coords: tuple[float, float]) -> tuple[str, float] | None:
+        async with semaphore:
+            legal = await naver.reverse_geocode_legal_dong(coords[0], coords[1], client)
+            code = legal.get("bjd_code") if legal else None
+            return (code, distance_km) if code else None
+
+    results = await asyncio.gather(*(_lookup(distance_km, coords) for distance_km, coords in candidates))
+    return [pair for pair in results if pair]
 
 
 async def _filter_by_radius(
@@ -217,7 +298,7 @@ async def _filter_by_radius(
     radius_km: float,
     client: httpx.AsyncClient,
     target_road_address: str | None = None,
-    sigungu_prefix: str | None = None,
+    dong_distance_km: dict[str, float] | None = None,
 ) -> list[dict]:
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
     묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
@@ -232,21 +313,18 @@ async def _filter_by_radius(
 
     `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)가 있으면
     `_road_priority`가 검색 대상 자신을 최우선으로 넣는다. 그 외 나머지는
-    `_dong_centroid_distances`로 도로명주소 개수보다 훨씬 적은 법정동 개수만큼만
-    먼저 지오코딩해서, 그 법정동 중심좌표가 검색 중심에 가까운 순으로 정렬한다
-    (배제가 아니라 정렬 - 위 함수 docstring 참고). `sigungu_prefix`(예: "경기도
-    오산시")가 있어야 법정동 이름 하나만으로도 정확히 지오코딩된다.
+    호출부(`run_search`)가 미리 구해서 넘겨준 `dong_distance_km`(법정동 중심좌표
+    -검색중심 거리, `_geocode_legal_dongs`로 도로명주소보다 훨씬 적게 지오코딩)로
+    가까운 법정동 순으로 정렬한다(배제가 아니라 정렬 - `_road_priority` docstring
+    참고).
     """
     _, max_geocode = get_radius_defaults()
+    dong_distance_km = dong_distance_km or {}
 
     road_legal_dong: dict[str, str] = {}
     for t in trades:
         if t["road_address"] and t["road_address"] not in road_legal_dong:
             road_legal_dong[t["road_address"]] = t.get("legal_dong") or ""
-
-    dong_distance_km = await _dong_centroid_distances(
-        {dong for dong in road_legal_dong.values() if dong}, sigungu_prefix, lat, lon, client
-    )
 
     unique_roads: list[str] = []
     seen_roads: set[str] = set()
@@ -310,27 +388,65 @@ def _describe_kapt_error(exc: Exception) -> str:
 
 
 async def _group_with_kapt_info(
-    trades: list[dict], bjd_code: str, dong_prefix: str, client: httpx.AsyncClient, warnings: list[str]
+    trades: list[dict],
+    bjd_codes: list[tuple[str, float]],
+    dong_prefix: str,
+    client: httpx.AsyncClient,
+    warnings: list[str],
 ) -> tuple[list[dict], list[dict], set[str]]:
     """kapt(공동주택 단지목록/기본정보) 조회가 실패해도 실거래 결과 자체는 이미
     확보했으니 전체 요청을 502로 죽이지 않는다 - warnings에 남기고 건축물정보
     없이(household_count 등 None) 계속 진행한다. kapt 엔드포인트가 아직 실키로
     검증되지 않은 상태(README "알려진 리스크" 참고)라 이 폴백이 특히 중요하다.
 
-    거래 목록뿐 아니라 이 법정동의 kapt 단지목록(complex_list)과 실제로 거래에
-    매칭된 kaptCode 집합도 같이 반환한다 - 호출부(run_search)가 "실거래는 없지만
-    반경 안에 있는 단지"(`_find_kapt_only_groups`)를 찾을 때 재사용하기 위해서다.
+    거래 목록뿐 아니라 kapt 단지목록(complex_list)과 실제로 거래에 매칭된 kaptCode
+    집합도 같이 반환한다 - 호출부(run_search)가 "실거래는 없지만 반경 안에 있는
+    단지"(`_find_kapt_only_groups`)를 찾을 때 재사용하기 위해서다.
+
+    `bjd_codes`는 검색 중심의 법정동코드 하나만이 아니라, 반경 안에 걸칠 수 있는
+    인접 법정동코드(+검색 중심까지의 거리)도 같이 들어올 수 있다
+    (`_nearby_dong_bjd_codes`) - kapt 단지목록 API가 법정동 단위로만 조회되기
+    때문에, 검색 중심 법정동 하나만 보면 정말 가까운 다른 법정동의 단지를
+    통째로 놓치는 문제가 실제로 있었다(오산칸타빌더퍼스트 사례, README "알려진
+    리스크" 참고). 여러 법정동의 결과를 kaptCode 기준으로 중복 제거해서 합치고,
+    각 후보에 그 출처 법정동의 거리를 `_dong_distance_km`로 달아둔다 -
+    `_find_kapt_only_groups`가 kapt 요청 상한(`_MAX_KAPT_CANDIDATE_LOOKUPS`) 안에서
+    먼 법정동보다 가까운 법정동 후보를 먼저 조회하도록 정렬할 때 쓴다.
 
     `trades`는 매매/전월세가 섞여 들어올 수 있다(`trade["deal_type"]`) - 같은
     건물이면 매매든 전월세든 같은 그룹으로 묶이고, deal_type에 따라 `rows`(매매)
     또는 `rent_rows`(전월세)로 나뉘어 들어간다. kaptCode 매칭은 어느 deal_type이든
     건물명이 같으므로 동일하게 시도한다.
     """
+    # 법정동코드 하나였을 때는 순차 호출도 무시할 만했지만, 인접 법정동까지
+    # 합치면(최대 `_MAX_NEARBY_DONGS`+1개) 순차 호출은 그만큼 응답이 느려진다 -
+    # kapt API 자체 요청 상한(429)을 겪은 적이 있어 세마포어로 동시성은 낮게
+    # (3) 잡는다 - 무제한 동시 호출은 상한을 다시 건드릴 위험이 있다.
+    list_semaphore = asyncio.Semaphore(3)
+
+    async def _fetch_one(bjd_code: str, dong_distance_km: float) -> list[dict]:
+        async with list_semaphore:
+            try:
+                fetched = await kapt.fetch_complex_list(bjd_code, client)
+            except _KAPT_ERRORS as exc:
+                warnings.append(_describe_kapt_error(exc))
+                return []
+            for candidate in fetched:
+                candidate["_dong_distance_km"] = dong_distance_km
+            return fetched
+
+    fetched_lists = await asyncio.gather(*(_fetch_one(code, dist) for code, dist in bjd_codes))
+
     complex_list: list[dict] = []
-    try:
-        complex_list = await kapt.fetch_complex_list(bjd_code, client)
-    except _KAPT_ERRORS as exc:
-        warnings.append(_describe_kapt_error(exc))
+    seen_kapt_codes: set[str] = set()
+    for fetched in fetched_lists:
+        for candidate in fetched:
+            code = candidate.get("kapt_code")
+            if code and code in seen_kapt_codes:
+                continue
+            if code:
+                seen_kapt_codes.add(code)
+            complex_list.append(candidate)
 
     groups: dict[str, dict] = {}
     basis_cache: dict[str, dict | None] = {}
@@ -431,7 +547,10 @@ async def _match_remaining_by_address(
 
     이름 매칭에 실패한 그룹이 없으면(가장 흔한 경우) 이 함수는 API 호출을
     전혀 하지 않는다 - 실패한 그룹이 있을 때만, 그리고 이미 다른 그룹에
-    배정된 kaptCode는 제외하고, 남은 후보 전체의 주소를 동시에 조회한다.
+    배정된 kaptCode는 제외하고, 남은 후보의 주소를 동시에 조회한다. 후보 수는
+    `_MAX_KAPT_CANDIDATE_LOOKUPS`로 상한을 둔다 - `_find_kapt_only_groups`와
+    같은 이유(인접 법정동까지 합친 뒤로 kapt API 자체 요청 상한(429)에
+    걸릴 수 있음)다. 가까운 법정동 것부터 쓰도록 `_dong_distance_km`로 정렬한다.
     """
     unmatched = [
         g for g in groups.values() if g["_kapt_code"] is None and g["_road_address"] and g["property_type"] == "아파트"
@@ -443,6 +562,8 @@ async def _match_remaining_by_address(
     remaining = [c for c in complex_list if c.get("kapt_code") and c["kapt_code"] not in used_codes]
     if not remaining:
         return
+    remaining.sort(key=lambda c: c.get("_dong_distance_km") if c.get("_dong_distance_km") is not None else float("inf"))
+    remaining = remaining[:_MAX_KAPT_CANDIDATE_LOOKUPS]
 
     semaphore = asyncio.Semaphore(10)
 
@@ -486,16 +607,23 @@ async def _find_kapt_only_groups(
     채운다. 이미 거래로 매칭된 kaptCode(`used_kapt_codes`)는 중복이니 건너뛴다.
 
     거래 기반 그룹과 달리 처음부터 kaptCode를 알고 있어서 이름 매칭이 필요 없다 -
-    다만 "반경 안인지"를 판정하려면 각 후보의 주소를 하나씩 지오코딩해야 한다.
-    `MAX_GEOCODE_CALLS`로 이 지오코딩 자체도 상한을 둔다(법정동 하나에 등록된
-    단지가 아주 많으면 이 사이드 조회만으로 응답이 느려질 수 있어서).
+    다만 "반경 안인지"를 판정하려면 각 후보의 주소를 하나씩 조회+지오코딩해야
+    한다. 이 조회는 `kapt.fetch_address`(kapt API)를 후보 수만큼 쓰는데, 인접
+    법정동까지 합친 `complex_list`는(`_group_with_kapt_info`) 법정동 하나만 보던
+    때보다 후보가 훨씬 많을 수 있어서 `MAX_GEOCODE_CALLS`(네이버 지오코딩용
+    상한, 120)를 그대로 재사용하면 kapt API 자체의 요청 상한(429)에 걸린다 -
+    실제로 겪었다. 그래서 kapt 후보 조회는 별도의 더 낮은 상한
+    (`_MAX_KAPT_CANDIDATE_LOOKUPS`)을 쓰고, `_group_with_kapt_info`가 각 후보에
+    달아둔 `_dong_distance_km`(그 후보가 나온 법정동의 검색중심 거리)로 가까운
+    법정동 후보부터 정렬해서 상한 안에서도 먼 법정동이 가까운 법정동의 조회
+    기회를 뺏지 않게 한다(배제가 아니라 정렬 - `_road_priority`와 같은 원칙).
     """
     remaining = [c for c in complex_list if c.get("kapt_code") and c["kapt_code"] not in used_kapt_codes]
     if not remaining:
         return []
 
-    _, max_geocode = get_radius_defaults()
-    remaining = remaining[:max_geocode]
+    remaining.sort(key=lambda c: c.get("_dong_distance_km") if c.get("_dong_distance_km") is not None else float("inf"))
+    remaining = remaining[:_MAX_KAPT_CANDIDATE_LOOKUPS]
     semaphore = asyncio.Semaphore(10)
 
     async def _locate(candidate: dict) -> tuple[str, str, float] | None:
