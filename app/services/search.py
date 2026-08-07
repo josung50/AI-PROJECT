@@ -70,10 +70,11 @@ async def run_search(
         lawd_cd = legal["bjd_code"][:5]
         center = {"lat": lat, "lon": lon, "legal_dong": legal.get("legal_dong_name")}
         legal_dong_name = legal.get("legal_dong_name") or ""
-        # MOLIT 거래의 legal_dong 필드(umdNm)는 "가수동"처럼 동 이름만 주므로,
-        # 네이버 리버스지오코딩이 주는 "경기도 오산시 가수동" 같은 전체 경로에서
-        # 마지막 토큰만 뽑아 같은 형식으로 맞춘다.
-        target_legal_dong = legal_dong_name.split()[-1] if legal_dong_name else None
+        # "경기도 오산시 가수동"에서 마지막 토큰(동 이름)을 뗀 앞부분 - MOLIT 거래의
+        # legal_dong 필드(umdNm, "가수동"처럼 동 이름만 줌)를 지오코딩용 주소로 다시
+        # 조립할 때 시군구를 붙여 동명이인 지역과 헷갈리지 않게 한다.
+        legal_dong_tokens = legal_dong_name.split()
+        sigungu_prefix = " ".join(legal_dong_tokens[:-1]) if len(legal_dong_tokens) > 1 else None
 
         start = date.fromisoformat(start_date)
         end = date.fromisoformat(end_date)
@@ -102,7 +103,7 @@ async def run_search(
         in_range = [t for t in all_trades if t["deal_date"] and start_iso <= t["deal_date"] <= end_iso]
 
         nearby = await _filter_by_radius(
-            in_range, lat, lon, radius_km, client, target_road_address, target_legal_dong
+            in_range, lat, lon, radius_km, client, target_road_address, sigungu_prefix
         )
         if not nearby:
             warnings.append("조건에 맞는 실거래가 없습니다")
@@ -142,11 +143,10 @@ async def run_search(
 def _road_priority(
     road: str,
     target_road_address: str | None,
-    road_legal_dong: str | None = None,
-    target_legal_dong: str | None = None,
-) -> int:
-    """검색 대상 자신의 주소, 그리고 검색 중심과 같은 법정동을 지오코딩 상한 안에
-    먼저 넣기 위한 우선순위.
+    dong_distance_km: float | None,
+) -> tuple[int, float]:
+    """검색 대상 자신의 주소를 최우선으로, 그다음은 그 도로명주소가 속한 법정동의
+    중심좌표가 검색 중심에 가까운 순으로 지오코딩 상한 안에 먼저 넣는 우선순위.
 
     조회기간이 길거나 거래량이 많은 시군구에서는 (매물유형,매매/전월세) 버킷
     안에서도 고유 도로명이 상한(MAX_GEOCODE_CALLS)을 훌쩍 넘을 수 있다 - 실제로
@@ -155,24 +155,59 @@ def _road_priority(
     0순위, 같은 도로명(번지 제외 - 긴 대로엔 단지가 여러 개 있어 이 단계만으론
     특정 단지가 보장되지 않음)을 1순위로 앞세운다.
 
-    이것만으로는 "검색한 대상이 아닌 다른 근처 단지"는 여전히 상한 밖으로
-    밀릴 수 있다 - 실제로 "오산 SKVIEW 2차"를 검색하면 반경 1km 안인
+    이 두 규칙만으로는 "검색한 대상이 아닌 다른 근처 단지"는 여전히 상한 밖으로
+    밀릴 수 있었다 - 실제로 "오산 SKVIEW 2차"를 검색하면 반경 1km 안인
     "오산칸타빌더퍼스트"(오산시 전체 아파트 전월세 고유 주소 145개 중 102번째)가
     상한(옛 기본값 40) 밖으로 밀려 지오코딩 자체를 못 받고 빠지는 게 실제로
-    확인됐다. 그래서 검색 중심과 같은 법정동(같은 동)인 거래는 2순위로
-    앞세운다 - MOLIT는 시군구 단위로만 데이터를 주므로 인접하되 다른 법정동
-    (이 사례처럼 동 경계 바로 건너편)까지는 이걸로도 못 잡는다. 그런 경우는
-    상한 자체(`MAX_GEOCODE_CALLS`)를 올리는 것만이 확실한 해결책이다.
+    확인됐다. 처음엔 "검색 중심과 같은 법정동이면 우선"이라는 단순 이분 티어를
+    추가했는데, 이건 칸타빌더퍼스트처럼 검색 중심과 **다른** 법정동(누읍동 vs
+    가수동)인 실제로 가까운 사례를 못 잡았다. 그래서 이분법 대신 `_filter_by_radius`
+    가 도로명주소보다 훨씬 적은 수의 법정동 중심좌표만 먼저 지오코딩해서 구한
+    `dong_distance_km`(그 도로명주소가 속한 법정동의 중심좌표 - 검색 중심 거리)를
+    연속값 정렬 기준으로 쓴다 - 나머지(2순위) 그룹 안에서 법정동이 가까울수록
+    앞에 온다. **이건 배제가 아니라 정렬일 뿐이다** - 법정동 경계는 원이 아니라
+    삐뚤빼뚤하므로 중심좌표 거리만으로 "반경 밖이니 제외"를 하면 실제로 가까운
+    주소를 잘못 쳐낼 위험이 있다(정확히 이 사례가 그랬다). 정렬만 하고 상한
+    안에서 실제 개별 도로명주소 지오코딩까지 마쳐야 진짜 반경 판정이 난다.
     """
     if target_road_address and road:
         if road in target_road_address:
-            return 0
+            return (0, 0.0)
         road_name = road.split()[0]
         if road_name and road_name in target_road_address:
-            return 1
-    if target_legal_dong and road_legal_dong and road_legal_dong == target_legal_dong:
-        return 2
-    return 3
+            return (1, 0.0)
+    return (2, dong_distance_km if dong_distance_km is not None else float("inf"))
+
+
+async def _dong_centroid_distances(
+    dong_names: set[str],
+    sigungu_prefix: str | None,
+    lat: float,
+    lon: float,
+    client: httpx.AsyncClient,
+) -> dict[str, float]:
+    """법정동 이름별로 "시군구+법정동" 하나만 지오코딩해서 중심좌표-검색중심 거리를
+    구한다 - 도로명주소 개수보다 법정동 개수가 훨씬 적어서(오산시 실측: 도로명주소
+    145개 vs 법정동 10여개) `_road_priority`의 정렬 우선순위로 쓰기에 훨씬 싸다.
+    `sigungu_prefix`가 없으면(이론상 legal_dong_name이 비정상일 때만) 동 이름만으로
+    지오코딩을 시도한다 - 동명이인 지역이 있으면 부정확할 수 있지만 정렬용
+    근사치일 뿐이라 감수한다. 지오코딩에 실패한 법정동은 결과 dict에서 빠지고,
+    호출부는 이걸 "거리 모름"(가장 낮은 우선순위)으로 처리한다.
+    """
+    if not dong_names:
+        return {}
+    semaphore = asyncio.Semaphore(10)
+
+    async def _locate(dong: str) -> tuple[str, float | None]:
+        async with semaphore:
+            query = f"{sigungu_prefix} {dong}".strip() if sigungu_prefix else dong
+            coords = await naver.geocode(query, client)
+            if not coords:
+                return dong, None
+            return dong, _haversine_km(lat, lon, coords[0], coords[1])
+
+    pairs = await asyncio.gather(*(_locate(dong) for dong in dong_names))
+    return {dong: distance for dong, distance in pairs if distance is not None}
 
 
 async def _filter_by_radius(
@@ -182,7 +217,7 @@ async def _filter_by_radius(
     radius_km: float,
     client: httpx.AsyncClient,
     target_road_address: str | None = None,
-    target_legal_dong: str | None = None,
+    sigungu_prefix: str | None = None,
 ) -> list[dict]:
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
     묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
@@ -195,9 +230,12 @@ async def _filter_by_radius(
     써버려 전월세가 0건으로 나왔었다). 같은 주소는 유형이 달라도 지오코딩을
     한 번만 하도록 `seen_roads`로 중복 호출은 막는다.
 
-    `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)와
-    `target_legal_dong`(좌표 클릭이어도 항상 있음)이 있으면 `_road_priority`로
-    정렬해서 상한 안에 검색 대상 자신 + 같은 법정동 거래가 먼저 들어오게 한다.
+    `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)가 있으면
+    `_road_priority`가 검색 대상 자신을 최우선으로 넣는다. 그 외 나머지는
+    `_dong_centroid_distances`로 도로명주소 개수보다 훨씬 적은 법정동 개수만큼만
+    먼저 지오코딩해서, 그 법정동 중심좌표가 검색 중심에 가까운 순으로 정렬한다
+    (배제가 아니라 정렬 - 위 함수 docstring 참고). `sigungu_prefix`(예: "경기도
+    오산시")가 있어야 법정동 이름 하나만으로도 정확히 지오코딩된다.
     """
     _, max_geocode = get_radius_defaults()
 
@@ -205,6 +243,10 @@ async def _filter_by_radius(
     for t in trades:
         if t["road_address"] and t["road_address"] not in road_legal_dong:
             road_legal_dong[t["road_address"]] = t.get("legal_dong") or ""
+
+    dong_distance_km = await _dong_centroid_distances(
+        {dong for dong in road_legal_dong.values() if dong}, sigungu_prefix, lat, lon, client
+    )
 
     unique_roads: list[str] = []
     seen_roads: set[str] = set()
@@ -220,7 +262,7 @@ async def _filter_by_radius(
         type_roads = sorted(
             candidates,
             key=lambda road: _road_priority(
-                road, target_road_address, road_legal_dong.get(road), target_legal_dong
+                road, target_road_address, dong_distance_km.get(road_legal_dong.get(road, ""))
             ),
         )[:max_geocode]
         for road in type_roads:
