@@ -69,6 +69,11 @@ async def run_search(
             return _empty_result(center, start_date, end_date, radius_km, ["좌표에서 법정동코드를 확인하지 못했습니다"])
         lawd_cd = legal["bjd_code"][:5]
         center = {"lat": lat, "lon": lon, "legal_dong": legal.get("legal_dong_name")}
+        legal_dong_name = legal.get("legal_dong_name") or ""
+        # MOLIT 거래의 legal_dong 필드(umdNm)는 "가수동"처럼 동 이름만 주므로,
+        # 네이버 리버스지오코딩이 주는 "경기도 오산시 가수동" 같은 전체 경로에서
+        # 마지막 토큰만 뽑아 같은 형식으로 맞춘다.
+        target_legal_dong = legal_dong_name.split()[-1] if legal_dong_name else None
 
         start = date.fromisoformat(start_date)
         end = date.fromisoformat(end_date)
@@ -96,7 +101,9 @@ async def run_search(
         start_iso, end_iso = start.isoformat(), end.isoformat()
         in_range = [t for t in all_trades if t["deal_date"] and start_iso <= t["deal_date"] <= end_iso]
 
-        nearby = await _filter_by_radius(in_range, lat, lon, radius_km, client, target_road_address)
+        nearby = await _filter_by_radius(
+            in_range, lat, lon, radius_km, client, target_road_address, target_legal_dong
+        )
         if not nearby:
             warnings.append("조건에 맞는 실거래가 없습니다")
 
@@ -132,8 +139,14 @@ async def run_search(
         }
 
 
-def _road_priority(road: str, target_road_address: str | None) -> int:
-    """검색 대상 자신의 주소를 지오코딩 상한 안에 확실히 넣기 위한 우선순위.
+def _road_priority(
+    road: str,
+    target_road_address: str | None,
+    road_legal_dong: str | None = None,
+    target_legal_dong: str | None = None,
+) -> int:
+    """검색 대상 자신의 주소, 그리고 검색 중심과 같은 법정동을 지오코딩 상한 안에
+    먼저 넣기 위한 우선순위.
 
     조회기간이 길거나 거래량이 많은 시군구에서는 (매물유형,매매/전월세) 버킷
     안에서도 고유 도로명이 상한(MAX_GEOCODE_CALLS)을 훌쩍 넘을 수 있다 - 실제로
@@ -141,15 +154,25 @@ def _road_priority(road: str, target_road_address: str | None) -> int:
     상한 밖으로 밀려서 전월세가 0건으로 나온 사례가 있었다. 정확히 같은 주소를
     0순위, 같은 도로명(번지 제외 - 긴 대로엔 단지가 여러 개 있어 이 단계만으론
     특정 단지가 보장되지 않음)을 1순위로 앞세운다.
+
+    이것만으로는 "검색한 대상이 아닌 다른 근처 단지"는 여전히 상한 밖으로
+    밀릴 수 있다 - 실제로 "오산 SKVIEW 2차"를 검색하면 반경 1km 안인
+    "오산칸타빌더퍼스트"(오산시 전체 아파트 전월세 고유 주소 145개 중 102번째)가
+    상한(옛 기본값 40) 밖으로 밀려 지오코딩 자체를 못 받고 빠지는 게 실제로
+    확인됐다. 그래서 검색 중심과 같은 법정동(같은 동)인 거래는 2순위로
+    앞세운다 - MOLIT는 시군구 단위로만 데이터를 주므로 인접하되 다른 법정동
+    (이 사례처럼 동 경계 바로 건너편)까지는 이걸로도 못 잡는다. 그런 경우는
+    상한 자체(`MAX_GEOCODE_CALLS`)를 올리는 것만이 확실한 해결책이다.
     """
-    if not target_road_address or not road:
+    if target_road_address and road:
+        if road in target_road_address:
+            return 0
+        road_name = road.split()[0]
+        if road_name and road_name in target_road_address:
+            return 1
+    if target_legal_dong and road_legal_dong and road_legal_dong == target_legal_dong:
         return 2
-    if road in target_road_address:
-        return 0
-    road_name = road.split()[0]
-    if road_name and road_name in target_road_address:
-        return 1
-    return 2
+    return 3
 
 
 async def _filter_by_radius(
@@ -159,6 +182,7 @@ async def _filter_by_radius(
     radius_km: float,
     client: httpx.AsyncClient,
     target_road_address: str | None = None,
+    target_legal_dong: str | None = None,
 ) -> list[dict]:
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
     묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
@@ -171,10 +195,16 @@ async def _filter_by_radius(
     써버려 전월세가 0건으로 나왔었다). 같은 주소는 유형이 달라도 지오코딩을
     한 번만 하도록 `seen_roads`로 중복 호출은 막는다.
 
-    `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)가 있으면
-    `_road_priority`로 정렬해서 상한 안에 검색 대상 자신이 확실히 들어오게 한다.
+    `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)와
+    `target_legal_dong`(좌표 클릭이어도 항상 있음)이 있으면 `_road_priority`로
+    정렬해서 상한 안에 검색 대상 자신 + 같은 법정동 거래가 먼저 들어오게 한다.
     """
     _, max_geocode = get_radius_defaults()
+
+    road_legal_dong: dict[str, str] = {}
+    for t in trades:
+        if t["road_address"] and t["road_address"] not in road_legal_dong:
+            road_legal_dong[t["road_address"]] = t.get("legal_dong") or ""
 
     unique_roads: list[str] = []
     seen_roads: set[str] = set()
@@ -187,7 +217,12 @@ async def _filter_by_radius(
                 if t["road_address"] and t["property_type"] == property_type and t["deal_type"] == deal_type
             )
         )
-        type_roads = sorted(candidates, key=lambda road: _road_priority(road, target_road_address))[:max_geocode]
+        type_roads = sorted(
+            candidates,
+            key=lambda road: _road_priority(
+                road, target_road_address, road_legal_dong.get(road), target_legal_dong
+            ),
+        )[:max_geocode]
         for road in type_roads:
             if road not in seen_roads:
                 seen_roads.add(road)

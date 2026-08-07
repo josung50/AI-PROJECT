@@ -33,5 +33,5 @@ def get_setting(key: str) -> str:
 
 def get_radius_defaults() -> tuple[float, int]:
     default_radius = float(os.environ.get("DEFAULT_RADIUS_KM", "1.0"))
-    max_geocode = int(os.environ.get("MAX_GEOCODE_CALLS", "40"))
+    max_geocode = int(os.environ.get("MAX_GEOCODE_CALLS", "120"))
     return default_radius, max_geocode
