@@ -15,6 +15,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 (`_fetch_house_groups`, 아파트/오피스텔의 `_group_with_kapt_info` 경로와 완전히
 분리된 별도 함수). 이 제약을 모르고 반경 필터링 로직에 그대로 끼워 넣지 말 것.
 
+**실거래가 없어도 kapt에 등록되어 있고 반경 안이면 결과에 넣는다** (`rows: []`,
+`_find_kapt_only_groups`) - 처음엔 "거래가 있는 단지"만 후보로 삼았는데, 준공
+직후 전매제한으로 매매가 아예 없는 신축 단지가 결과에서 통째로 빠지는 걸 실제
+사용자가 겪고 나서 추가했다. 검색 결과가 비거나 특정 단지가 안 나온다고 바로
+"버그"로 판단하지 말고, 원본 API(MOLIT)에 애초에 그 기간 거래 자체가 없는 건지
+먼저 확인할 것 - 이 기능이 있어도 kapt에조차 없는 단지(신축 미등록 등)는 여전히
+못 잡는다.
+
 **`README.md`가 설계/구현/알려진 리스크의 authoritative 문서다.** 코드를 바꾸면
 README의 해당 절(특히 "알려진 리스크 / 검증 필요 항목")도 같이 갱신할 것.
 

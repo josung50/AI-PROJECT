@@ -285,6 +285,17 @@
       <div class="count-badge">${group.rows.length}건</div>`;
     card.appendChild(header);
 
+    if (group.rows.length === 0) {
+      // 실거래는 없지만(전매제한 등) 반경 안이라 건축물정보만으로 포함된 단지 -
+      // 빈 표만 덜렁 보여주면 오류처럼 보이니 이유를 명시한다.
+      const note = document.createElement("div");
+      note.className = "meta";
+      note.style.padding = "10px 14px";
+      note.textContent = "이 조회기간 동안 실거래가 없습니다 (전매제한 등으로 매매가 없는 신축 단지일 수 있음) - 건축물정보만 표시합니다.";
+      card.appendChild(note);
+      return card;
+    }
+
     const areaLabel = isHouse ? "연면적" : "전용면적";
     const table = document.createElement("table");
     table.innerHTML = `<thead><tr>

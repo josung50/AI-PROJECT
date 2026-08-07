@@ -91,7 +91,10 @@ async def run_search(
             warnings.append("조건에 맞는 실거래가 없습니다")
 
         dong_prefix = dong_prefix_from_legal_name(legal.get("legal_dong_name", ""))
-        groups = await _group_with_kapt_info(nearby, legal["bjd_code"], dong_prefix, client, warnings)
+        groups, complex_list, used_kapt_codes = await _group_with_kapt_info(
+            nearby, legal["bjd_code"], dong_prefix, client, warnings
+        )
+        groups += await _find_kapt_only_groups(complex_list, used_kapt_codes, lat, lon, radius_km, client, warnings)
         await _attach_building_ledger_info(groups, client, warnings)
         warnings.append(_SUPPLY_AREA_WARNING)
 
@@ -178,11 +181,15 @@ def _describe_kapt_error(exc: Exception) -> str:
 
 async def _group_with_kapt_info(
     trades: list[dict], bjd_code: str, dong_prefix: str, client: httpx.AsyncClient, warnings: list[str]
-) -> list[dict]:
+) -> tuple[list[dict], list[dict], set[str]]:
     """kapt(공동주택 단지목록/기본정보) 조회가 실패해도 실거래 결과 자체는 이미
     확보했으니 전체 요청을 502로 죽이지 않는다 - warnings에 남기고 건축물정보
     없이(household_count 등 None) 계속 진행한다. kapt 엔드포인트가 아직 실키로
     검증되지 않은 상태(README "알려진 리스크" 참고)라 이 폴백이 특히 중요하다.
+
+    거래 목록뿐 아니라 이 법정동의 kapt 단지목록(complex_list)과 실제로 거래에
+    매칭된 kaptCode 집합도 같이 반환한다 - 호출부(run_search)가 "실거래는 없지만
+    반경 안에 있는 단지"(`_find_kapt_only_groups`)를 찾을 때 재사용하기 위해서다.
     """
     complex_list: list[dict] = []
     try:
@@ -235,6 +242,7 @@ async def _group_with_kapt_info(
                 group["_kapt_code"] = matched["kapt_code"]
 
     await _match_remaining_by_address(groups, complex_list, client, warnings)
+    used_kapt_codes = {g["_kapt_code"] for g in groups.values() if g["_kapt_code"]}
 
     for group in groups.values():
         kapt_code = group.pop("_kapt_code", None)
@@ -258,7 +266,7 @@ async def _group_with_kapt_info(
     for group in result:
         group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
     result.sort(key=lambda g: g["kapt_name"])
-    return result
+    return result, complex_list, used_kapt_codes
 
 
 async def _match_remaining_by_address(
@@ -309,6 +317,89 @@ async def _match_remaining_by_address(
         if matched_code:
             group["_kapt_code"] = matched_code
             address_by_code.pop(matched_code, None)  # 한 그룹당 한 번만 쓰이게
+
+
+async def _find_kapt_only_groups(
+    complex_list: list[dict],
+    used_kapt_codes: set[str],
+    lat: float,
+    lon: float,
+    radius_km: float,
+    client: httpx.AsyncClient,
+    warnings: list[str],
+) -> list[dict]:
+    """실거래가 하나도 없어도, kapt에 등록되어 있고 반경 안에 있으면 건축물정보만
+    으로 그룹을 만든다.
+
+    실제 사용자 사례: 준공 후 전매제한 기간이라 매매 실거래가 전혀 없는 신축
+    단지가 있었다. 기존 흐름은 거래를 기준으로 후보를 추리기 때문에 이런 단지는
+    kapt에 멀쩡히 등록되어 있어도 결과에서 통째로 빠졌다 - 이 함수가 그 빈자리를
+    채운다. 이미 거래로 매칭된 kaptCode(`used_kapt_codes`)는 중복이니 건너뛴다.
+
+    거래 기반 그룹과 달리 처음부터 kaptCode를 알고 있어서 이름 매칭이 필요 없다 -
+    다만 "반경 안인지"를 판정하려면 각 후보의 주소를 하나씩 지오코딩해야 한다.
+    `MAX_GEOCODE_CALLS`로 이 지오코딩 자체도 상한을 둔다(법정동 하나에 등록된
+    단지가 아주 많으면 이 사이드 조회만으로 응답이 느려질 수 있어서).
+    """
+    remaining = [c for c in complex_list if c.get("kapt_code") and c["kapt_code"] not in used_kapt_codes]
+    if not remaining:
+        return []
+
+    _, max_geocode = get_radius_defaults()
+    remaining = remaining[:max_geocode]
+    semaphore = asyncio.Semaphore(10)
+
+    async def _locate(candidate: dict) -> tuple[str, str, float] | None:
+        async with semaphore:
+            try:
+                address = await kapt.fetch_address(candidate["kapt_code"], client)
+            except _KAPT_ERRORS:
+                return None
+            if not address:
+                return None
+            coords = await naver.geocode(address, client)
+            if not coords:
+                return None
+            distance_km = _haversine_km(lat, lon, coords[0], coords[1])
+            if distance_km > radius_km:
+                return None
+            return candidate["kapt_code"], address, round(distance_km, 3)
+
+    located = [item for item in await asyncio.gather(*(_locate(c) for c in remaining)) if item]
+    if not located:
+        return []
+
+    groups: list[dict] = []
+    for kapt_code, address, _distance_km in located:
+        try:
+            basis = await kapt.fetch_complex_basis(kapt_code, client)
+        except _KAPT_ERRORS as exc:
+            warnings.append(_describe_kapt_error(exc))
+            continue
+        if not basis:
+            continue
+        groups.append(
+            {
+                "kapt_name": basis["kapt_name"] or address,
+                "property_type": "아파트",
+                "household_count": basis["household_count"],
+                "builder": basis["builder"],
+                "completion_date": basis["completion_date"],
+                "parking": basis["parking"],
+                "coverage_ratio": None,
+                "floor_area_ratio": None,
+                "site_area_m2": None,
+                "rows": [],
+                "_road_address": address,
+            }
+        )
+
+    if groups:
+        warnings.append(
+            f"이 기간 동안 실거래는 없지만 반경 안에 있는 단지 {len(groups)}곳을 "
+            "건축물정보만으로 결과에 포함했습니다 (전매제한 등으로 매매가 없는 신축 단지 등)"
+        )
+    return groups
 
 
 async def _attach_building_ledger_info(groups: list[dict], client: httpx.AsyncClient, warnings: list[str]) -> None:
