@@ -299,20 +299,18 @@
       <div class="count-badge">${totalCount}건</div>`;
     card.appendChild(header);
 
-    if (totalCount === 0) {
-      // 실거래는 없지만(전매제한 등) 반경 안이라 건축물정보만으로 포함된 단지 -
-      // 빈 표만 덜렁 보여주면 오류처럼 보이니 이유를 명시한다.
+    const areaLabel = isHouse ? "연면적" : "전용면적";
+
+    function buildEmptyNote(label) {
       const note = document.createElement("div");
       note.className = "meta";
       note.style.padding = "10px 14px";
-      note.textContent = "이 조회기간 동안 실거래가 없습니다 (전매제한 등으로 매매가 없는 신축 단지일 수 있음) - 건축물정보만 표시합니다.";
-      card.appendChild(note);
-      return card;
+      note.textContent = `이 조회기간 동안 ${label} 실거래가 없습니다.`;
+      return note;
     }
 
-    const areaLabel = isHouse ? "연면적" : "전용면적";
-
-    function buildSaleTable() {
+    function buildSaleContent() {
+      if (group.rows.length === 0) return buildEmptyNote("매매");
       const table = document.createElement("table");
       table.innerHTML = `<thead><tr>
         <th>${areaLabel}</th><th>거래일자</th><th>거래금액</th><th>층</th><th>중심에서 거리</th>
@@ -332,7 +330,8 @@
       return table;
     }
 
-    function buildRentTable() {
+    function buildRentContent() {
+      if (rentRows.length === 0) return buildEmptyNote("전월세");
       const table = document.createElement("table");
       table.innerHTML = `<thead><tr>
         <th>${areaLabel}</th><th>계약일자</th><th>보증금</th><th>월세</th><th>층</th><th>중심에서 거리</th>
@@ -353,44 +352,47 @@
       return table;
     }
 
-    if (group.rows.length > 0 && rentRows.length > 0) {
-      // 매매/전월세 둘 다 있으면 탭으로 나눈다 - 하나만 있으면 탭 없이 그 표만 보여준다.
-      const tabs = document.createElement("div");
-      tabs.className = "deal-tabs";
-      const saleBtn = document.createElement("button");
-      saleBtn.type = "button";
-      saleBtn.className = "deal-tab active";
-      saleBtn.textContent = `매매 (${group.rows.length})`;
-      const rentBtn = document.createElement("button");
-      rentBtn.type = "button";
-      rentBtn.className = "deal-tab";
-      rentBtn.textContent = `전월세 (${rentRows.length})`;
-      tabs.appendChild(saleBtn);
-      tabs.appendChild(rentBtn);
-      card.appendChild(tabs);
+    // 매매/전월세 탭은 데이터 유무와 상관없이 항상 둘 다 보여준다(형식 통일) -
+    // 데이터가 없는 쪽은 표 대신 "실거래가 없습니다" 안내만 그 탭 안에 넣는다.
+    // 기본 탭은 매매에 데이터가 있으면 매매, 없고 전월세만 있으면 전월세.
+    const tabs = document.createElement("div");
+    tabs.className = "deal-tabs";
+    const saleBtn = document.createElement("button");
+    saleBtn.type = "button";
+    saleBtn.className = "deal-tab";
+    saleBtn.textContent = `매매 (${group.rows.length})`;
+    const rentBtn = document.createElement("button");
+    rentBtn.type = "button";
+    rentBtn.className = "deal-tab";
+    rentBtn.textContent = `전월세 (${rentRows.length})`;
+    tabs.appendChild(saleBtn);
+    tabs.appendChild(rentBtn);
+    card.appendChild(tabs);
 
-      const saleTable = buildSaleTable();
-      const rentTable = buildRentTable();
-      rentTable.style.display = "none";
-      card.appendChild(saleTable);
-      card.appendChild(rentTable);
+    const saleContent = buildSaleContent();
+    const rentContent = buildRentContent();
+    card.appendChild(saleContent);
+    card.appendChild(rentContent);
 
-      saleBtn.addEventListener("click", () => {
-        saleBtn.classList.add("active");
-        rentBtn.classList.remove("active");
-        saleTable.style.display = "";
-        rentTable.style.display = "none";
-      });
-      rentBtn.addEventListener("click", () => {
-        rentBtn.classList.add("active");
-        saleBtn.classList.remove("active");
-        rentTable.style.display = "";
-        saleTable.style.display = "none";
-      });
-    } else if (group.rows.length > 0) {
-      card.appendChild(buildSaleTable());
+    function activateSale() {
+      saleBtn.classList.add("active");
+      rentBtn.classList.remove("active");
+      saleContent.style.display = "";
+      rentContent.style.display = "none";
+    }
+    function activateRent() {
+      rentBtn.classList.add("active");
+      saleBtn.classList.remove("active");
+      rentContent.style.display = "";
+      saleContent.style.display = "none";
+    }
+    saleBtn.addEventListener("click", activateSale);
+    rentBtn.addEventListener("click", activateRent);
+
+    if (group.rows.length > 0 || rentRows.length === 0) {
+      activateSale();
     } else {
-      card.appendChild(buildRentTable());
+      activateRent();
     }
 
     return card;
