@@ -48,6 +48,8 @@ async def run_search(
     """
     warnings: list[str] = []
 
+    target_road_address: str | None = None
+
     async with httpx.AsyncClient() as client:
         if lat is None or lon is None:
             if not query or not query.strip():
@@ -59,6 +61,7 @@ async def run_search(
             if not coords:
                 return _empty_result(None, start_date, end_date, radius_km, ["주소는 찾았지만 좌표 변환(지오코딩)에 실패했습니다"])
             lat, lon = coords
+            target_road_address = road_address
 
         legal = await naver.reverse_geocode_legal_dong(lat, lon, client)
         if not legal or not legal.get("bjd_code"):
@@ -93,7 +96,7 @@ async def run_search(
         start_iso, end_iso = start.isoformat(), end.isoformat()
         in_range = [t for t in all_trades if t["deal_date"] and start_iso <= t["deal_date"] <= end_iso]
 
-        nearby = await _filter_by_radius(in_range, lat, lon, radius_km, client)
+        nearby = await _filter_by_radius(in_range, lat, lon, radius_km, client, target_road_address)
         if not nearby:
             warnings.append("조건에 맞는 실거래가 없습니다")
 
@@ -129,8 +132,33 @@ async def run_search(
         }
 
 
+def _road_priority(road: str, target_road_address: str | None) -> int:
+    """검색 대상 자신의 주소를 지오코딩 상한 안에 확실히 넣기 위한 우선순위.
+
+    조회기간이 길거나 거래량이 많은 시군구에서는 (매물유형,매매/전월세) 버킷
+    안에서도 고유 도로명이 상한(MAX_GEOCODE_CALLS)을 훌쩍 넘을 수 있다 - 실제로
+    19개월치를 조회했더니 검색한 바로 그 주소(사용자가 입력한 도로명주소)조차
+    상한 밖으로 밀려서 전월세가 0건으로 나온 사례가 있었다. 정확히 같은 주소를
+    0순위, 같은 도로명(번지 제외 - 긴 대로엔 단지가 여러 개 있어 이 단계만으론
+    특정 단지가 보장되지 않음)을 1순위로 앞세운다.
+    """
+    if not target_road_address or not road:
+        return 2
+    if road in target_road_address:
+        return 0
+    road_name = road.split()[0]
+    if road_name and road_name in target_road_address:
+        return 1
+    return 2
+
+
 async def _filter_by_radius(
-    trades: list[dict], lat: float, lon: float, radius_km: float, client: httpx.AsyncClient
+    trades: list[dict],
+    lat: float,
+    lon: float,
+    radius_km: float,
+    client: httpx.AsyncClient,
+    target_road_address: str | None = None,
 ) -> list[dict]:
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
     묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
@@ -142,6 +170,9 @@ async def _filter_by_radius(
     사이에서(전월세 거래량이 매매보다 훨씬 많은 지역에서 매매가 40개 상한을 다
     써버려 전월세가 0건으로 나왔었다). 같은 주소는 유형이 달라도 지오코딩을
     한 번만 하도록 `seen_roads`로 중복 호출은 막는다.
+
+    `target_road_address`(아파트명/도로명주소로 검색했을 때만 있음)가 있으면
+    `_road_priority`로 정렬해서 상한 안에 검색 대상 자신이 확실히 들어오게 한다.
     """
     _, max_geocode = get_radius_defaults()
 
@@ -149,13 +180,14 @@ async def _filter_by_radius(
     seen_roads: set[str] = set()
     buckets = dict.fromkeys((t["property_type"], t["deal_type"]) for t in trades)
     for property_type, deal_type in buckets:
-        type_roads = list(
+        candidates = list(
             dict.fromkeys(
                 t["road_address"]
                 for t in trades
                 if t["road_address"] and t["property_type"] == property_type and t["deal_type"] == deal_type
             )
-        )[:max_geocode]
+        )
+        type_roads = sorted(candidates, key=lambda road: _road_priority(road, target_road_address))[:max_geocode]
         for road in type_roads:
             if road not in seen_roads:
                 seen_roads.add(road)
