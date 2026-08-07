@@ -102,7 +102,12 @@ async def fetch_complex_basis(kapt_code: str, client: httpx.AsyncClient) -> dict
     if not item:
         return None
 
-    household_count = _to_int(item.get("kaptdaCnt"))
+    # kaptdaCnt(세대수)가 0이거나 비어 있는 준공 직후 신축 단지가 실제로 있다
+    # ("오산칸타빌더퍼스트" 실측: kaptdaCnt=0.0인데 같은 응답의 hoCnt=514는 채워져
+    # 있었다 - "세대수 정보가 아예 없다"가 아니라 kapt가 kaptdaCnt를 이 필드보다
+    # 늦게 채워넣는 것으로 보인다). kaptdaCnt가 없을 때만 hoCnt로 폴백한다 -
+    # 정상적으로 kaptdaCnt가 채워진 단지는 그 값을 그대로 쓴다.
+    household_count = _to_int(item.get("kaptdaCnt")) or _to_int(item.get("hoCnt"))
     ground, underground = await _fetch_parking(kapt_code, client)
     total = None
     if ground is not None or underground is not None:
