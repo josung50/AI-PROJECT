@@ -344,6 +344,19 @@ async def _attach_building_ledger_info(groups: list[dict], client: httpx.AsyncCl
             group["coverage_ratio"] = ledger["coverage_ratio"]
             group["floor_area_ratio"] = ledger["floor_area_ratio"]
             group["site_area_m2"] = ledger["site_area_m2"]
+            # kapt가 이미 채운 값(더 정확함 - 단지 전체 기준)은 덮어쓰지 않는다.
+            # 오피스텔처럼 kapt 매칭 자체가 안 되는 그룹에서는 이게 유일한 출처다.
+            if group["completion_date"] is None:
+                group["completion_date"] = ledger["completion_date"]
+            if group["household_count"] is None:
+                group["household_count"] = ledger["unit_count"]
+            if group["parking"] is None and ledger["parking_total"] is not None:
+                group["parking"] = {
+                    "ground": None,
+                    "underground": None,
+                    "total": ledger["parking_total"],
+                    "per_household": None,
+                }
 
 
 async def _fetch_house_groups(

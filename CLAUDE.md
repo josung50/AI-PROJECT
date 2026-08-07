@@ -88,6 +88,12 @@ POST /api/search 검색 실행 (routers/search.py, 업스트림 에러를 502로
   (주차대수)가 서로 다른 오퍼레이션이다. 건축HUB는 총괄표제부에 레코드가 없는
   단지(단일 동 등)가 흔해서 표제부로 폴백해야 한다. 둘 다 `app/clients/kapt.py`,
   `app/clients/building_ledger.py`의 모듈 docstring에 이유가 적혀 있다.
+- **건축HUB 표제부는 건폐율/용적률 말고도 준공일자(`useAprDay`)/호수(`hoCnt`)/
+  주차대수(자주식+기계식 합)가 있다** — 처음엔 건폐율/용적률만 뽑아 쓰다가
+  오피스텔에 세대수/준공일자/주차대수가 하나도 안 나온다는 지적을 받고 나서야
+  이 필드들을 추가로 뽑아냈다. kapt 값이 있으면 절대 덮어쓰지 않는다(단지 전체
+  기준인 kapt가 건물 1개 기준인 표제부보다 정확함) - `_attach_building_ledger_info`
+  참고. 시공사만은 이 API에 필드 자체가 없어 kapt 매칭 실패 시 대안이 없다.
 - 네이버 Reverse Geocoding 응답 파싱은 실제 검색에서 legal_dong이 매번 정확히
   나와서 간접 검증됐다(전국 예외 케이스까지 확인한 건 아님).
 - 네이버 지도 JS SDK는 `ncpKeyId` 파라미터를 써야 한다 — 예전 이름 `ncpClientId`는

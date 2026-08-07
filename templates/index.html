@@ -123,8 +123,8 @@
       <div class="field-row">
         <div class="checkbox-field">
           <label for="includeOffitel"><input type="checkbox" id="includeOffitel" /> 오피스텔 포함</label>
-          <div class="hint">오피스텔은 kapt(공동주택관리정보)에 등록되지 않아 세대수/시공사/주차대수는 안 나오고
-          거래 내역과 건폐율/용적률만 나옵니다. 아파트와 함께 조회하면 API 호출이 늘어 조회가 느려집니다.</div>
+          <div class="hint">오피스텔은 kapt(공동주택관리정보)에 등록되지 않아 시공사는 안 나오지만,
+          건축물대장 기준 호수/준공일자/주차대수/건폐율/용적률은 나옵니다. 아파트와 함께 조회하면 API 호출이 늘어 조회가 느려집니다.</div>
         </div>
         <div class="checkbox-field">
           <label for="includeHouse"><input type="checkbox" id="includeHouse" /> 단독/다가구 포함</label>
@@ -248,8 +248,17 @@
 
     const header = document.createElement("summary");
     header.className = "group-header";
+    const isOffi = group.property_type === "오피스텔";
+    const isHouse = group.property_type === "단독" || group.property_type === "다가구";
+    const badgeClass = isHouse ? "house" : isOffi ? "offi" : "apt";
+
     const metaParts = [];
-    if (group.household_count) metaParts.push(`세대수 ${group.household_count.toLocaleString("ko-KR")}`);
+    if (group.household_count) {
+      // kapt(공동주택)는 "세대수"지만, 건축HUB에서 채운 값(오피스텔 등)은
+      // hoCnt(호수) 기준이라 단위가 다르다는 걸 라벨로 구분한다.
+      const unitLabel = isOffi ? "호수" : "세대수";
+      metaParts.push(`${unitLabel} ${group.household_count.toLocaleString("ko-KR")}`);
+    }
     if (group.builder) metaParts.push(`시공사 ${group.builder}`);
     if (group.completion_date) metaParts.push(`준공일자 ${group.completion_date}`);
     if (group.parking && group.parking.total !== null && group.parking.total !== undefined) {
@@ -262,9 +271,6 @@
     if (group.floor_area_ratio !== null && group.floor_area_ratio !== undefined) {
       metaParts.push(`용적률 ${group.floor_area_ratio}%`);
     }
-    const isOffi = group.property_type === "오피스텔";
-    const isHouse = group.property_type === "단독" || group.property_type === "다가구";
-    const badgeClass = isHouse ? "house" : isOffi ? "offi" : "apt";
     const badgeHtml = `<span class="type-badge ${badgeClass}">${group.property_type}</span>`;
     let fallbackMeta = "공동주택 기본정보 매칭 안 됨";
     if (isOffi) fallbackMeta = "오피스텔은 공동주택정보(kapt) 대상이 아님";

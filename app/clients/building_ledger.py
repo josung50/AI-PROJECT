@@ -29,12 +29,18 @@ def _require_key() -> str:
 async def fetch_recap_title(
     sigungu_cd: str, bjdong_cd: str, plat_gb_cd: str, bun: str, ji: str, client: httpx.AsyncClient
 ) -> dict | None:
-    """건폐율(bcRat)/용적률(vlRat)을 조회한다.
+    """건폐율(bcRat)/용적률(vlRat)과 준공일자/호수/주차대수를 조회한다.
 
     총괄표제부(getBrRecapTitleInfo)를 먼저 시도하고, 결과가 없으면 표제부
     (getBrTitleInfo)로 폴백한다 - 실제로 확인해보니 총괄표제부는 한 대지 안에
     여러 개의 일반 건축물이 있는 단지에만 존재하고, 단일 동 단지는 총괄표제부
-    레코드 자체가 없어 표제부만 봐야 한다(둘 다 bcRat/vlRat 필드는 동일).
+    레코드 자체가 없어 표제부만 봐야 한다(둘 다 필드 구성은 동일).
+
+    시공사 정보는 이 API에 없다 - kapt(공동주택 한정)에서만 나온다. 준공일자
+    (useAprDay)/호수(hoCnt)/주차대수(자주식+기계식, 옥내+옥외 합산)는 아파트가
+    아닌 건물(오피스텔 등)에도 있어서, kapt 매칭이 안 되는 그룹에 대한 유일한
+    출처가 된다 - search.py가 kapt 값이 없을 때만 이 값으로 채운다(kapt가 더
+    정확하므로 덮어쓰지 않음).
     """
     params = {
         "serviceKey": _require_key(),
@@ -54,10 +60,17 @@ async def fetch_recap_title(
     if not item:
         return None
 
+    parking_fields = ("indrAutoUtcnt", "oudrAutoUtcnt", "indrMechUtcnt", "oudrMechUtcnt")
+    parking_counts = [_to_int(item.get(f)) for f in parking_fields]
+    parking_total = sum(c for c in parking_counts if c is not None) if any(c is not None for c in parking_counts) else None
+
     return {
         "coverage_ratio": _to_float(item.get("bcRat")),
         "floor_area_ratio": _to_float(item.get("vlRat")),
         "site_area_m2": _to_float(item.get("platArea")),
+        "completion_date": item.get("useAprDay") or None,
+        "unit_count": _to_int(item.get("hoCnt")),
+        "parking_total": parking_total,
     }
 
 
@@ -75,5 +88,12 @@ async def _fetch_first_item(url: str, params: dict, client: httpx.AsyncClient) -
 def _to_float(value) -> float | None:
     try:
         return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value) -> int | None:
+    try:
+        return int(value)
     except (TypeError, ValueError):
         return None
