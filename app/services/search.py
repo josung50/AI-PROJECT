@@ -36,6 +36,7 @@ async def run_search(
     radius_km: float,
     include_officetel: bool = False,
     include_house: bool = False,
+    include_rent: bool = False,
 ) -> dict:
     """검색 조건 3종(아파트명/도로명/좌표) 중 무엇으로 들어왔든 결국 "중심좌표 + 기간 +
     반경" 하나의 조건으로 합쳐서 처리한다 - 세 검색방식이 결과적으로 동일한 로직을
@@ -75,6 +76,12 @@ async def run_search(
         fetchers = [molit.fetch_monthly_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
         if include_officetel:
             fetchers += [molit.fetch_monthly_officetel_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+        if include_rent:
+            fetchers += [molit.fetch_monthly_apt_rent_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+            if include_officetel:
+                fetchers += [
+                    molit.fetch_monthly_officetel_rent_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list
+                ]
         monthly_results = await asyncio.gather(*fetchers, return_exceptions=True)
         all_trades: list[dict] = []
         for result in monthly_results:
@@ -100,7 +107,16 @@ async def run_search(
 
         if include_house:
             house_groups = await _fetch_house_groups(
-                lawd_cd, deal_ymd_list, start_iso, end_iso, legal.get("legal_dong_name", ""), lat, lon, client, warnings
+                lawd_cd,
+                deal_ymd_list,
+                start_iso,
+                end_iso,
+                legal.get("legal_dong_name", ""),
+                lat,
+                lon,
+                include_rent,
+                client,
+                warnings,
             )
             groups = groups + house_groups
 
@@ -119,20 +135,25 @@ async def _filter_by_radius(
     """같은 도로명(=같은 건물)의 중복 거래는 지오코딩을 한 번만 하도록 도로명 단위로
     묶고, 지오코딩 호출 상한(MAX_GEOCODE_CALLS) 안에서 처리한다.
 
-    이 상한은 매물 유형(아파트/오피스텔)별로 따로 적용한다 - 합쳐서 하나의 상한을
-    쓰면 먼저 처리되는 유형(항상 아파트가 먼저 온다)이 상한을 다 써버려서 뒤에 오는
-    유형(오피스텔)이 지오코딩 기회 자체를 못 받는 문제가 실제로 있었다. 거래량이
-    많은 지역에서 오피스텔 포함 검색을 했을 때 오피스텔이 통째로 0건 나오는
-    증상으로 나타났다.
+    이 상한은 (매물 유형, 매매/전월세) 조합별로 따로 적용한다 - 합쳐서 하나의
+    상한을 쓰면 먼저 처리되는 쪽(항상 아파트 매매가 먼저 온다)이 상한을 다
+    써버려서 뒤에 오는 쪽이 지오코딩 기회 자체를 못 받는 문제가 실제로 두 번
+    있었다: 처음엔 아파트/오피스텔 사이에서, 나중엔 같은 아파트라도 매매/전월세
+    사이에서(전월세 거래량이 매매보다 훨씬 많은 지역에서 매매가 40개 상한을 다
+    써버려 전월세가 0건으로 나왔었다). 같은 주소는 유형이 달라도 지오코딩을
+    한 번만 하도록 `seen_roads`로 중복 호출은 막는다.
     """
     _, max_geocode = get_radius_defaults()
 
     unique_roads: list[str] = []
     seen_roads: set[str] = set()
-    for property_type in ("아파트", "오피스텔"):
+    buckets = dict.fromkeys((t["property_type"], t["deal_type"]) for t in trades)
+    for property_type, deal_type in buckets:
         type_roads = list(
             dict.fromkeys(
-                t["road_address"] for t in trades if t["road_address"] and t["property_type"] == property_type
+                t["road_address"]
+                for t in trades
+                if t["road_address"] and t["property_type"] == property_type and t["deal_type"] == deal_type
             )
         )[:max_geocode]
         for road in type_roads:
@@ -190,6 +211,11 @@ async def _group_with_kapt_info(
     거래 목록뿐 아니라 이 법정동의 kapt 단지목록(complex_list)과 실제로 거래에
     매칭된 kaptCode 집합도 같이 반환한다 - 호출부(run_search)가 "실거래는 없지만
     반경 안에 있는 단지"(`_find_kapt_only_groups`)를 찾을 때 재사용하기 위해서다.
+
+    `trades`는 매매/전월세가 섞여 들어올 수 있다(`trade["deal_type"]`) - 같은
+    건물이면 매매든 전월세든 같은 그룹으로 묶이고, deal_type에 따라 `rows`(매매)
+    또는 `rent_rows`(전월세)로 나뉘어 들어간다. kaptCode 매칭은 어느 deal_type이든
+    건물명이 같으므로 동일하게 시도한다.
     """
     complex_list: list[dict] = []
     try:
@@ -215,21 +241,34 @@ async def _group_with_kapt_info(
                 "floor_area_ratio": None,
                 "site_area_m2": None,
                 "rows": [],
+                "rent_rows": [],
                 "_kapt_code": None,
                 # 대표 도로명주소 - 건축HUB 조회(총괄표제부)를 위한 PNU 변환에 씀.
                 # 같은 그룹 안 거래는 전부 같은 건물이라 첫 거래 것만 있으면 충분하다.
                 "_road_address": trade["road_address"],
             },
         )
-        group["rows"].append(
-            {
-                "area_m2": trade["area_m2"],
-                "deal_date": trade["deal_date"],
-                "price_10k_won": trade["price_10k_won"],
-                "floor": trade["floor"],
-                "distance_km": trade["distance_km"],
-            }
-        )
+        if trade["deal_type"] == "전월세":
+            group["rent_rows"].append(
+                {
+                    "area_m2": trade["area_m2"],
+                    "deal_date": trade["deal_date"],
+                    "deposit_10k_won": trade["deposit_10k_won"],
+                    "monthly_rent_10k_won": trade["monthly_rent_10k_won"],
+                    "floor": trade["floor"],
+                    "distance_km": trade["distance_km"],
+                }
+            )
+        else:
+            group["rows"].append(
+                {
+                    "area_m2": trade["area_m2"],
+                    "deal_date": trade["deal_date"],
+                    "price_10k_won": trade["price_10k_won"],
+                    "floor": trade["floor"],
+                    "distance_km": trade["distance_km"],
+                }
+            )
 
         # kapt(공동주택관리정보시스템)는 아파트 전용 등록부라 오피스텔은 애초에
         # 목록에 없다 - 매칭을 시도해봤자 실패만 하니 아파트 그룹만 시도한다.
@@ -265,6 +304,7 @@ async def _group_with_kapt_info(
     result = list(groups.values())
     for group in result:
         group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
+        group["rent_rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
     result.sort(key=lambda g: g["kapt_name"])
     return result, complex_list, used_kapt_codes
 
@@ -390,6 +430,7 @@ async def _find_kapt_only_groups(
                 "floor_area_ratio": None,
                 "site_area_m2": None,
                 "rows": [],
+                "rent_rows": [],
                 "_road_address": address,
             }
         )
@@ -458,10 +499,12 @@ async def _fetch_house_groups(
     legal_dong_name: str,
     lat: float,
     lon: float,
+    include_rent: bool,
     client: httpx.AsyncClient,
     warnings: list[str],
 ) -> list[dict]:
-    """단독/다가구 매매 실거래를 검색 중심과 같은 법정동 단위로만 포함한다.
+    """단독/다가구 매매(+선택 시 전월세) 실거래를 검색 중심과 같은 법정동 단위로만
+    포함한다.
 
     이 API는 지번을 "6**"처럼 마스킹해서 줘서(개인정보 보호) 건물 단위 정밀
     지오코딩이 불가능하다 - 그래서 아파트/오피스텔과 같은 반경 필터링을 포기하고,
@@ -477,10 +520,10 @@ async def _fetch_house_groups(
         warnings.append("법정동명을 확인하지 못해 단독/다가구 거래를 조회하지 못했습니다")
         return []
 
-    monthly_results = await asyncio.gather(
-        *(molit.fetch_monthly_sh_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list),
-        return_exceptions=True,
-    )
+    fetchers = [molit.fetch_monthly_sh_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+    if include_rent:
+        fetchers += [molit.fetch_monthly_sh_rent_trades(lawd_cd, ymd, client) for ymd in deal_ymd_list]
+    monthly_results = await asyncio.gather(*fetchers, return_exceptions=True)
     all_trades: list[dict] = []
     for result in monthly_results:
         if isinstance(result, list):
@@ -522,21 +565,35 @@ async def _fetch_house_groups(
                 "floor_area_ratio": None,
                 "site_area_m2": None,
                 "rows": [],
+                "rent_rows": [],
             },
         )
-        group["rows"].append(
-            {
-                "area_m2": trade["area_m2"],
-                "deal_date": trade["deal_date"],
-                "price_10k_won": trade["price_10k_won"],
-                "floor": None,
-                "distance_km": dong_distance,
-            }
-        )
+        if trade["deal_type"] == "전월세":
+            group["rent_rows"].append(
+                {
+                    "area_m2": trade["area_m2"],
+                    "deal_date": trade["deal_date"],
+                    "deposit_10k_won": trade["deposit_10k_won"],
+                    "monthly_rent_10k_won": trade["monthly_rent_10k_won"],
+                    "floor": None,
+                    "distance_km": dong_distance,
+                }
+            )
+        else:
+            group["rows"].append(
+                {
+                    "area_m2": trade["area_m2"],
+                    "deal_date": trade["deal_date"],
+                    "price_10k_won": trade["price_10k_won"],
+                    "floor": None,
+                    "distance_km": dong_distance,
+                }
+            )
 
     result = list(groups.values())
     for group in result:
         group["rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
+        group["rent_rows"].sort(key=lambda r: (r["area_m2"], r["deal_date"]))
     return result
 
 

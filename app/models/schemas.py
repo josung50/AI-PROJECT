@@ -18,6 +18,15 @@ class TransactionRow(BaseModel):
     distance_km: float | None = None
 
 
+class RentTransactionRow(BaseModel):
+    area_m2: float
+    deal_date: str
+    deposit_10k_won: int
+    monthly_rent_10k_won: int
+    floor: int | None = None
+    distance_km: float | None = None
+
+
 class ApartmentGroup(BaseModel):
     kapt_name: str
     property_type: str = "아파트"
@@ -29,6 +38,7 @@ class ApartmentGroup(BaseModel):
     floor_area_ratio: float | None = None
     site_area_m2: float | None = None
     rows: list[TransactionRow]
+    rent_rows: list[RentTransactionRow] = []
 
 
 class SearchCenter(BaseModel):
@@ -51,6 +61,7 @@ class SearchRequest(BaseModel):
     radius_km: float
     include_officetel: bool = False
     include_house: bool = False
+    include_rent: bool = False
 
 
 class SearchResponse(BaseModel):
