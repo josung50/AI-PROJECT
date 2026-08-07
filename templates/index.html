@@ -326,7 +326,18 @@
       ["용적률", g => g.floor_area_ratio != null ? `${g.floor_area_ratio}%` : "-"],
       ["준공", g => formatCompletion(g.completion_date)],
       ["시공사", g => g.builder || "-"],
-      ["주차대수(세대당)", g => (g.parking && g.parking.per_household != null) ? g.parking.per_household.toFixed(2) : "-"],
+      ["주차대수", g => {
+        // 세대당 비율(per_household)은 household_count로 나눠서 구하는 값이라,
+        // 세대수가 0/미확정인 단지(예: 준공 직후 kapt에 세대수가 아직 안 올라온
+        // 신축)는 주차대수 자체(parking.total)는 있어도 비율만 null이 된다 -
+        // 카드 상세 메타(renderGroup)도 이 경우 총 대수로 폴백하는 것과 동일하게
+        // 맞춘다. 비율이 없다고 "-"로 지워버리면 실제 데이터가 있는데도 안
+        // 보이는 것처럼 보인다(오산칸타빌더퍼스트 사례).
+        if (!g.parking) return "-";
+        if (g.parking.per_household != null) return `${g.parking.per_household.toFixed(2)} (세대당)`;
+        if (g.parking.total != null) return `${g.parking.total}대`;
+        return "-";
+      }],
     ];
     const infoTable = document.createElement("table");
     let infoHtml = `<thead><tr><th>구분</th>${colHeaders}</tr></thead><tbody>`;
