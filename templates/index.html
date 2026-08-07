@@ -16,7 +16,7 @@
     font-family: -apple-system, "Malgun Gothic", sans-serif;
     max-width: 960px;
     margin: 32px auto;
-    padding: 0 16px;
+    padding: 0 16px 70px;
     color: #1a1a1a;
   }
   h1 { font-size: 1.4rem; margin-bottom: 4px; }
@@ -82,11 +82,60 @@
   .group-header .name { font-weight: 700; font-size: 1.05rem; }
   .group-header .meta { font-size: 0.82rem; color: #555; margin-top: 2px; }
   .group-header .count-badge { font-size: 0.78rem; color: #555; background: #eee; border-radius: 10px; padding: 2px 9px; flex-shrink: 0; }
+  .group-header input.group-select { width: auto; margin: 0; flex-shrink: 0; cursor: pointer; }
 
-  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th, td { padding: 6px 12px; text-align: right; border-top: 1px solid #eee; }
-  th:first-child, td:first-child { text-align: left; }
+  #compareBar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 500;
+    background: #1a1a1a; color: #fff; padding: 10px 16px;
+    display: none; align-items: center; justify-content: center; gap: 16px;
+    font-size: 0.88rem;
+  }
+  #compareBar button {
+    padding: 6px 16px; border-radius: 6px; border: none; cursor: pointer; font-size: 0.85rem;
+  }
+  #compareBar #compareBtn { background: #1a73e8; color: #fff; }
+  #compareBar #compareBtn:disabled { background: #555; cursor: default; }
+  #compareBar #compareClearBtn { background: #444; color: #fff; }
+
+  #summaryModalOverlay {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+    z-index: 1000; align-items: center; justify-content: center; padding: 20px;
+  }
+  #summaryModal {
+    background: #fff; border-radius: 10px; width: 100%; max-width: 920px;
+    max-height: 85vh; overflow-y: auto; padding: 20px 24px;
+  }
+  .summary-modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .summary-modal-header h2 { font-size: 1.1rem; margin: 0; }
+  .summary-modal-header button { border: 1px solid #ccc; background: none; border-radius: 4px; padding: 4px 12px; cursor: pointer; }
+  .summary-modal-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .summary-modal-controls select { padding: 6px 10px; font-size: 0.9rem; }
+  .summary-modal-controls .hint { font-size: 0.78rem; color: #777; }
+  #summaryModalBody { margin-top: 14px; }
+  #summaryModalBody .area-heading { font-weight: 700; margin: 16px 0 6px; font-size: 0.92rem; }
+  #summaryModalBody table { margin-bottom: 8px; table-layout: auto; }
+  #summaryModalBody th, #summaryModalBody td { text-align: center; }
+  #summaryModalBody th:first-child, #summaryModalBody td:first-child {
+    text-align: left; background: #fafafa; font-weight: 600; width: 130px;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; table-layout: fixed; }
+  th, td { padding: 7px 14px; text-align: right; border-top: 1px solid #eee; font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: center; }
   th { color: #555; font-weight: 600; background: #fafafa; }
+
+  table.table-sale th:nth-child(1), table.table-sale td:nth-child(1) { width: 18%; }
+  table.table-sale th:nth-child(2), table.table-sale td:nth-child(2) { width: 18%; }
+  table.table-sale th:nth-child(3), table.table-sale td:nth-child(3) { width: 26%; }
+  table.table-sale th:nth-child(4), table.table-sale td:nth-child(4) { width: 10%; }
+  table.table-sale th:nth-child(5), table.table-sale td:nth-child(5) { width: 28%; }
+
+  table.table-rent th:nth-child(1), table.table-rent td:nth-child(1) { width: 15%; }
+  table.table-rent th:nth-child(2), table.table-rent td:nth-child(2) { width: 15%; }
+  table.table-rent th:nth-child(3), table.table-rent td:nth-child(3) { width: 19%; }
+  table.table-rent th:nth-child(4), table.table-rent td:nth-child(4) { width: 17%; }
+  table.table-rent th:nth-child(5), table.table-rent td:nth-child(5) { width: 8%; }
+  table.table-rent th:nth-child(6), table.table-rent td:nth-child(6) { width: 26%; }
 </style>
 </head>
 <body>
@@ -153,6 +202,32 @@
   <div id="status"></div>
   <div id="results"></div>
 
+  <div id="compareBar">
+    <span id="compareCount">0/4 선택됨</span>
+    <button type="button" id="compareBtn" disabled>요약정보 보기</button>
+    <button type="button" id="compareClearBtn">선택 해제</button>
+  </div>
+
+  <div id="summaryModalOverlay">
+    <div id="summaryModal">
+      <div class="summary-modal-header">
+        <h2>단지 비교 요약</h2>
+        <button type="button" id="summaryModalClose">닫기</button>
+      </div>
+      <div class="summary-modal-controls">
+        <label for="pyeongBandSelect" style="margin:0">평형대</label>
+        <select id="pyeongBandSelect">
+          <option value="10">10평대</option>
+          <option value="20">20평대</option>
+          <option value="30" selected>30평대</option>
+          <option value="40">40평대</option>
+        </select>
+        <span class="hint">공급면적 API가 없어 전용면적에 근사 배수(1.3배)를 적용한 추정 평형입니다 - 실제 공급면적과 차이가 있을 수 있습니다.</span>
+      </div>
+      <div id="summaryModalBody"></div>
+    </div>
+  </div>
+
 <script>
 (function () {
   const NAVER_CLIENT_ID = {{ naver_client_id | tojson }};
@@ -161,6 +236,157 @@
   let map = null;
   let marker = null;
   let resultCircle = null;
+
+  // --- 단지 비교 요약(체크박스 최대 4개 선택 → 팝업) ---
+  const MAX_COMPARE = 4;
+  const selectedGroups = new Map(); // group.__id -> group
+  let nextGroupId = 0;
+
+  // 공급면적 API가 없어 전용면적으로만 평형을 근사한다 - 공급/전용 비율은
+  // 통상 1.3배 안팎이라는 사용자 확인을 거쳐 이 배수를 그대로 쓴다(정확한 값 아님).
+  const PYEONG_M2 = 3.3058;
+  const SUPPLY_FACTOR = 1.3;
+  function approxPyeong(areaM2) {
+    return (areaM2 * SUPPLY_FACTOR) / PYEONG_M2;
+  }
+  function pyeongBand(areaM2) {
+    return Math.floor(approxPyeong(areaM2) / 10) * 10;
+  }
+
+  function formatCompletion(v) {
+    if (!v || v.length < 6) return v || "-";
+    return v.slice(2, 4) + "." + v.slice(4, 6);
+  }
+  function formatEok(v10kWon) {
+    return (v10kWon / 10000).toFixed(2) + "억";
+  }
+  function averageOf(list) {
+    if (!list.length) return null;
+    return list.reduce((a, b) => a + b, 0) / list.length;
+  }
+
+  function updateCompareBar() {
+    const bar = document.getElementById("compareBar");
+    const n = selectedGroups.size;
+    document.getElementById("compareCount").textContent = `${n}/${MAX_COMPARE} 선택됨`;
+    document.getElementById("compareBtn").disabled = n === 0;
+    bar.style.display = n > 0 ? "flex" : "none";
+  }
+
+  // 평형대(10/20/30/40평대) 안에서도 정확한 전용면적은 단지마다 다르므로,
+  // 서로 다른 면적끼리 뭉쳐서 평균내지 않는다 - 반올림한 평 단위로 소그룹을
+  // 나눠 각각 별도 행으로 보여준다(사용자 명시적 요청).
+  function buildAreaBreakdown(selected, band) {
+    const pyeongMap = new Map(); // roundedPyeong -> { areaM2, per: Map(id -> {...}) }
+    for (const { id, group } of selected) {
+      const byPyeong = new Map(); // roundedPyeong -> { areaM2, sale: [], rent: [] }
+      for (const row of group.rows) {
+        if (pyeongBand(row.area_m2) !== band) continue;
+        const p = Math.round(approxPyeong(row.area_m2));
+        if (!byPyeong.has(p)) byPyeong.set(p, { areaM2: row.area_m2, sale: [], rent: [] });
+        byPyeong.get(p).sale.push(row.price_10k_won);
+      }
+      for (const row of group.rent_rows || []) {
+        if (pyeongBand(row.area_m2) !== band) continue;
+        if (row.monthly_rent_10k_won) continue; // 반전세/월세는 "전세가"에서 제외
+        const p = Math.round(approxPyeong(row.area_m2));
+        if (!byPyeong.has(p)) byPyeong.set(p, { areaM2: row.area_m2, sale: [], rent: [] });
+        byPyeong.get(p).rent.push(row.deposit_10k_won);
+      }
+      for (const [p, val] of byPyeong) {
+        if (!pyeongMap.has(p)) pyeongMap.set(p, { areaM2: val.areaM2, per: new Map() });
+        const entry = pyeongMap.get(p);
+        if (val.areaM2 < entry.areaM2) entry.areaM2 = val.areaM2;
+        entry.per.set(id, {
+          saleAvg: averageOf(val.sale), saleCount: val.sale.length,
+          rentAvg: averageOf(val.rent), rentCount: val.rent.length,
+        });
+      }
+    }
+    return [...pyeongMap.entries()].sort((a, b) => a[0] - b[0]);
+  }
+
+  function renderSummaryBody() {
+    const body = document.getElementById("summaryModalBody");
+    body.innerHTML = "";
+    const selected = [...selectedGroups.entries()].map(([id, group]) => ({ id, group }));
+    if (selected.length === 0) {
+      body.textContent = "선택된 단지가 없습니다.";
+      return;
+    }
+
+    const colHeaders = selected.map((_, i) => `<th>${i + 1}</th>`).join("");
+
+    const infoRows = [
+      ["단지명", g => g.kapt_name],
+      ["세대수", g => g.household_count
+        ? `${g.household_count.toLocaleString("ko-KR")}${g.property_type === "오피스텔" ? "호" : "세대"}`
+        : "-"],
+      ["건폐율", g => g.coverage_ratio != null ? `${g.coverage_ratio}%` : "-"],
+      ["용적률", g => g.floor_area_ratio != null ? `${g.floor_area_ratio}%` : "-"],
+      ["준공", g => formatCompletion(g.completion_date)],
+      ["시공사", g => g.builder || "-"],
+      ["주차대수(세대당)", g => (g.parking && g.parking.per_household != null) ? g.parking.per_household.toFixed(2) : "-"],
+    ];
+    const infoTable = document.createElement("table");
+    let infoHtml = `<thead><tr><th>구분</th>${colHeaders}</tr></thead><tbody>`;
+    for (const [label, fn] of infoRows) {
+      infoHtml += `<tr><td>${label}</td>` + selected.map(s => `<td>${fn(s.group)}</td>`).join("") + "</tr>";
+    }
+    infoHtml += "</tbody>";
+    infoTable.innerHTML = infoHtml;
+    body.appendChild(infoTable);
+
+    const band = parseInt(document.getElementById("pyeongBandSelect").value, 10);
+    const breakdown = buildAreaBreakdown(selected, band);
+    if (breakdown.length === 0) {
+      const note = document.createElement("div");
+      note.className = "meta";
+      note.style.marginTop = "10px";
+      note.textContent = `선택한 단지 중 ${band}평대(추정) 거래가 없습니다.`;
+      body.appendChild(note);
+      return;
+    }
+
+    const dealRows = [
+      ["실거래가", v => v && v.saleAvg != null ? formatEok(v.saleAvg) : "-"],
+      ["거래건수", v => v && v.saleCount ? `${v.saleCount}건` : "-"],
+      ["전세가", v => v && v.rentAvg != null ? formatEok(v.rentAvg) : "-"],
+      ["건수", v => v && v.rentCount ? `${v.rentCount}건` : "-"],
+    ];
+    for (const [pyeong, info] of breakdown) {
+      const heading = document.createElement("div");
+      heading.className = "area-heading";
+      heading.textContent = `약 ${pyeong}평 (전용 ${info.areaM2.toFixed(1)}㎡ 기준, 추정치)`;
+      body.appendChild(heading);
+
+      const table = document.createElement("table");
+      let html = `<thead><tr><th>구분</th>${colHeaders}</tr></thead><tbody>`;
+      for (const [label, fn] of dealRows) {
+        html += `<tr><td>${label}</td>` + selected.map(s => `<td>${fn(info.per.get(s.id))}</td>`).join("") + "</tr>";
+      }
+      html += "</tbody>";
+      table.innerHTML = html;
+      body.appendChild(table);
+    }
+  }
+
+  document.getElementById("compareBtn").addEventListener("click", () => {
+    renderSummaryBody();
+    document.getElementById("summaryModalOverlay").style.display = "flex";
+  });
+  document.getElementById("compareClearBtn").addEventListener("click", () => {
+    selectedGroups.clear();
+    document.querySelectorAll("input.group-select").forEach(cb => { cb.checked = false; });
+    updateCompareBar();
+  });
+  document.getElementById("summaryModalClose").addEventListener("click", () => {
+    document.getElementById("summaryModalOverlay").style.display = "none";
+  });
+  document.getElementById("summaryModalOverlay").addEventListener("click", (e) => {
+    if (e.target.id === "summaryModalOverlay") e.target.style.display = "none";
+  });
+  document.getElementById("pyeongBandSelect").addEventListener("change", renderSummaryBody);
 
   const queryInput = document.getElementById("queryInput");
   const coordLabel = document.getElementById("coordLabel");
@@ -297,6 +523,30 @@
         ${metaHtml}
       </div>
       <div class="count-badge">${totalCount}건</div>`;
+
+    group.__id = nextGroupId++;
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "group-select";
+    checkbox.title = "요약 비교에 추가 (최대 4개)";
+    // summary 안의 클릭은 기본적으로 details를 펼치고/접는다 - 체크박스 클릭이
+    // 그 토글까지 같이 트리거되는 걸 막으려면 클릭 이벤트가 summary까지
+    // 버블링되지 않게 막아야 한다(stopPropagation).
+    checkbox.addEventListener("click", (e) => e.stopPropagation());
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        if (selectedGroups.size >= MAX_COMPARE) {
+          checkbox.checked = false;
+          alert(`요약 비교는 최대 ${MAX_COMPARE}개까지 선택할 수 있습니다.`);
+          return;
+        }
+        selectedGroups.set(group.__id, group);
+      } else {
+        selectedGroups.delete(group.__id);
+      }
+      updateCompareBar();
+    });
+    header.insertBefore(checkbox, header.firstChild);
     card.appendChild(header);
 
     const areaLabel = isHouse ? "연면적" : "전용면적";
@@ -312,6 +562,7 @@
     function buildSaleContent() {
       if (group.rows.length === 0) return buildEmptyNote("매매");
       const table = document.createElement("table");
+      table.className = "table-sale";
       table.innerHTML = `<thead><tr>
         <th>${areaLabel}</th><th>거래일자</th><th>거래금액</th><th>층</th><th>중심에서 거리</th>
       </tr></thead>`;
@@ -333,6 +584,7 @@
     function buildRentContent() {
       if (rentRows.length === 0) return buildEmptyNote("전월세");
       const table = document.createElement("table");
+      table.className = "table-rent";
       table.innerHTML = `<thead><tr>
         <th>${areaLabel}</th><th>계약일자</th><th>보증금</th><th>월세</th><th>층</th><th>중심에서 거리</th>
       </tr></thead>`;
@@ -401,6 +653,12 @@
   function renderResults(data) {
     const resultsEl = document.getElementById("results");
     resultsEl.innerHTML = "";
+
+    // 새 조회 결과는 카드 객체가 전부 새로 생기므로, 이전 조회에서 선택했던
+    // 비교 대상은 더 이상 유효하지 않다 - 팝업까지 같이 초기화한다.
+    selectedGroups.clear();
+    document.getElementById("summaryModalOverlay").style.display = "none";
+    updateCompareBar();
 
     if (data.warnings && data.warnings.length) {
       const box = document.createElement("div");
